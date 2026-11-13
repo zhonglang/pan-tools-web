@@ -36,6 +36,24 @@ def load_target(raw: str) -> dict:
     data = json.loads(raw)
     if not isinstance(data, dict):
         raise ValueError("条目无效")
+    if data.get("mode") == "combined":
+        targets = data.get("targets")
+        name = data.get("name")
+        password = data.get("password")
+        period = data.get("period")
+        if not isinstance(targets, list) or not targets:
+            raise ValueError("条目无效")
+        if not isinstance(name, str) or not isinstance(password, str) or not isinstance(period, str):
+            raise ValueError("条目无效")
+        for row in targets:
+            if not isinstance(row, dict):
+                raise ValueError("条目无效")
+            if not isinstance(row.get("path"), str) or not isinstance(row.get("name"), str):
+                raise ValueError("条目无效")
+            fs_id = row.get("fs_id")
+            if fs_id is not None and not isinstance(fs_id, int):
+                raise ValueError("条目无效")
+        return data
     fs_id = data.get("fs_id")
     path = data.get("path")
     name = data.get("name")
@@ -48,6 +66,11 @@ def load_target(raw: str) -> dict:
     if not isinstance(password, str) or not isinstance(period, str):
         raise ValueError("条目无效")
     return data
+
+
+def _path_file_id(path: str) -> str:
+    value = path[1:] if path.startswith("/") else path
+    return value.rstrip("/")
 
 
 def execute_share(
@@ -99,18 +122,54 @@ def _run_share(session, adapter, item, account, job, cookie, sleeper, now) -> st
         item.status = "running"
         item.updated_at = now
         try:
-            created = adapter.create_share(
-                cookie,
-                target.get("fs_id"),
-                target["password"],
-                target["period"],
-                path=target["path"],
-                name=target["name"],
-            )
+            if target.get("mode") == "combined":
+                rows = target["targets"]
+                first = rows[0]
+                if account.provider == "baidu":
+                    ids = [row.get("fs_id") for row in rows]
+                    if any(not isinstance(value, int) for value in ids):
+                        raise TransferFailed()
+                    created = adapter.create_share(
+                        cookie,
+                        ids[0],
+                        target["password"],
+                        target["period"],
+                        path=first["path"],
+                        name=target["name"],
+                        file_ids=ids,
+                    )
+                else:
+                    ids = [_path_file_id(row["path"]) for row in rows]
+                    if any(not value for value in ids):
+                        raise TransferFailed()
+                    created = adapter.create_share(
+                        cookie,
+                        first.get("fs_id"),
+                        target["password"],
+                        target["period"],
+                        path=first["path"],
+                        name=target["name"],
+                        file_ids=ids,
+                    )
+                link_name = target["name"]
+                link_path = first["path"]
+                fallback_password = target["password"]
+            else:
+                created = adapter.create_share(
+                    cookie,
+                    target.get("fs_id"),
+                    target["password"],
+                    target["period"],
+                    path=target["path"],
+                    name=target["name"],
+                )
+                link_name = target["name"]
+                link_path = target["path"]
+                fallback_password = target["password"]
             if isinstance(created, tuple):
                 link, share_password = created
             else:
-                link, share_password = created, target["password"]
+                link, share_password = created, fallback_password
         except RateLimited:
             if item.attempts >= 3:
                 item.status = "failed"
@@ -138,8 +197,8 @@ def _run_share(session, adapter, item, account, job, cookie, sleeper, now) -> st
                 account_id=job.account_id,
                 job_id=job.id,
                 baidu_share_id=matched.group(1) if matched else None,
-                name=target["name"],
-                path=target["path"],
+                name=link_name,
+                path=link_path,
                 url=link,
                 password=share_password or None,
                 expired=False,

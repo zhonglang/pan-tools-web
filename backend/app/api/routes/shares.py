@@ -19,7 +19,7 @@ from app.pans.errors import LoginRejected, PathNotFound
 from app.services.quota import PaidRequired, reserve_shares
 from app.api.routes.transfers import owned_drive, pan_client, relogin, to_job
 from app.schemas import JobOut, ShareBatchIn
-from app.services.shares import shares_xlsx
+from app.services.shares import combined_share_title, shares_xlsx
 from app.services.transfers import clean_directory_label, normalize_directory
 
 router = APIRouter()
@@ -101,8 +101,9 @@ def create_share_job(
     for target in body.targets:
         if not _in_current_directory(account.provider, directory, target.path, listed):
             raise HTTPException(status_code=422, detail="只能分享当前目录中的项目")
+    combined = body.mode == "combined"
     try:
-        reserve_shares(session, user, moment, len(body.targets))
+        reserve_shares(session, user, moment, 1 if combined else len(body.targets))
     except PaidRequired as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     job = Job(
@@ -118,16 +119,25 @@ def create_share_job(
     add_job(session, job)
     session.flush()
     items: list[JobItem] = []
-    for target in body.targets:
+    if combined:
         item = JobItem(
             job_id=job.id,
             input_text=json.dumps(
                 {
-                    "fs_id": target.fs_id,
-                    "path": target.path,
-                    "name": target.name,
+                    "mode": "combined",
+                    "name": combined_share_title(
+                        [{"name": target.name} for target in body.targets]
+                    ),
                     "password": item_password,
                     "period": str(body.period),
+                    "targets": [
+                        {
+                            "fs_id": target.fs_id,
+                            "path": target.path,
+                            "name": target.name,
+                        }
+                        for target in body.targets
+                    ],
                 },
                 ensure_ascii=False,
                 separators=(",", ":"),
@@ -138,7 +148,29 @@ def create_share_job(
             updated_at=moment,
         )
         add_item(session, item)
-        items.append(item)
+        items = [item]
+    else:
+        for target in body.targets:
+            item = JobItem(
+                job_id=job.id,
+                input_text=json.dumps(
+                    {
+                        "fs_id": target.fs_id,
+                        "path": target.path,
+                        "name": target.name,
+                        "password": item_password,
+                        "period": str(body.period),
+                    },
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ),
+                status="pending",
+                attempts=0,
+                created_at=moment,
+                updated_at=moment,
+            )
+            add_item(session, item)
+            items.append(item)
     session.commit()
     return to_job(job, items)
 

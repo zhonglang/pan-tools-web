@@ -7,7 +7,7 @@ import httpx
 from sqlalchemy import select
 
 from app.core.crypto import encrypt_cookie
-from app.models import DailyUsage, Job, PanAccount, ShareLink, User
+from app.models import DailyUsage, Job, JobItem, PanAccount, ShareLink, User
 from app.services.shares import combined_share_title, execute_share
 from app.services.transfers import EXPIRED
 from tests.test_transfers import COOKIE, KEY, NOW
@@ -29,6 +29,79 @@ TARGETS = [
 ]
 
 
+def test_execute_combined_share_calls_baidu_once_with_all_fs_ids(client):
+    account_id = bind_and_pay(client, email="combined-run@example.com")
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "gettemplatevariable" in url:
+            return httpx.Response(200, json={"errno": 0, "result": {"bdstoken": "bd-token"}})
+        if "share/set" in url:
+            form = parse_qs(request.content.decode())
+            seen["fid_list"] = json.loads(form["fid_list"][0])
+            return httpx.Response(200, json={"errno": 0, "link": "https://pan.baidu.com/s/1combo"})
+        raise AssertionError(url)
+
+    install(client, handler)
+    created = client.post(
+        "/api/shares",
+        json={
+            "account_id": account_id,
+            "directory": "/",
+            "period": 0,
+            "password": "zz99",
+            "mode": "combined",
+            "targets": TARGETS,
+        },
+    )
+    job_id = created.json()["id"]
+    with client.app.state.session_factory() as session:
+        job = session.get(Job, job_id)
+        execute_share(
+            session,
+            client.app.state.pan_http_client,
+            job,
+            sleeper=lambda _s: None,
+            now=NOW,
+        )
+        session.commit()
+        links = session.scalars(select(ShareLink).where(ShareLink.job_id == job_id)).all()
+        assert len(links) == 1
+        assert links[0].name == "说明.txt等2个文件"
+        assert links[0].path == "/说明.txt"
+        assert "1combo" in links[0].url
+    assert seen["fid_list"] == [11, 12]
+
+
+def test_combined_share_job_reserves_one_and_stores_all_targets(client):
+    account_id = bind_and_pay(client, email="combined-api@example.com")
+    created = client.post(
+        "/api/shares",
+        json={
+            "account_id": account_id,
+            "directory": "/",
+            "period": 7,
+            "password": "ab12",
+            "mode": "combined",
+            "targets": TARGETS,
+        },
+    )
+    assert created.status_code == 201
+    body = created.json()
+    assert len(body["items"]) == 1
+    with client.app.state.session_factory() as session:
+        job = session.get(Job, body["id"])
+        items = session.scalars(select(JobItem).where(JobItem.job_id == job.id)).all()
+        assert len(items) == 1
+        payload = json.loads(items[0].input_text)
+        assert payload["mode"] == "combined"
+        assert payload["name"] == "说明.txt等2个文件"
+        assert len(payload["targets"]) == 2
+        usage = session.scalars(select(DailyUsage)).one()
+        assert usage.share_count == 1
+
+
 def register(client, email="share@example.com"):
     response = client.post("/api/auth/register", json={"email": email, "password": "password-123"})
     assert response.status_code == 201
@@ -39,7 +112,7 @@ def bind_and_pay(client, email="share@example.com"):
     with client.app.state.session_factory() as session:
         user = session.scalars(select(User).where(User.email == email)).one()
         user.plan = "paid"
-        user.plan_expires_at = NOW + timedelta(days=30)
+        user.plan_expires_at = NOW + timedelta(days=3650)
         account = PanAccount(
             user_id=user.id,
             provider="baidu",
