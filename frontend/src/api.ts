@@ -365,6 +365,7 @@ export const api = {
     visibility: "public" | "private",
     password: string | null,
     directoryLabel?: string | null,
+    mode: "separate" | "combined" = "separate",
   ) =>
     request<Job>("/api/shares", {
       method: "POST",
@@ -376,6 +377,7 @@ export const api = {
         period,
         visibility,
         password,
+        mode,
       }),
     }),
   startDownload: (accountId: number, path: string) =>

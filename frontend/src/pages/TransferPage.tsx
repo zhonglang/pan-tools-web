@@ -303,6 +303,7 @@ export default function TransferPage({ user }: { user: User }) {
   const [period, setPeriod] = useState(0);
   const [shareDefaults, setShareDefaults] = useState({ baidu: "", quark: "", xunlei: "" });
   const [shareOpen, setShareOpen] = useState(false);
+  const [shareMode, setShareMode] = useState<"separate" | "combined">("separate");
   const [visibility, setVisibility] = useState<"public" | "private">("public");
   const [shareCode, setShareCode] = useState("");
   const [shareDialogError, setShareDialogError] = useState("");
@@ -859,6 +860,7 @@ export default function TransferPage({ user }: { user: User }) {
   }
 
   function openBatchShare() {
+    setShareMode("separate");
     setVisibility(baiduLocked ? "private" : "public");
     const provider = account?.provider === "xunlei" ? "xunlei" : "quark";
     setShareCode(baiduLocked ? shareDefaults.baidu : shareDefaults[provider]);
@@ -900,6 +902,7 @@ export default function TransferPage({ user }: { user: User }) {
         xunleiQuick ? "public" : visibility,
         xunleiQuick || visibility !== "private" ? null : trimmed,
         label,
+        shareMode,
       );
       setShareOpen(false);
       setChecked({});
@@ -1950,7 +1953,7 @@ export default function TransferPage({ user }: { user: User }) {
             onClick={(event) => event.stopPropagation()}
           >
             <h2 id="share-mode-title" className="text-base font-semibold text-ink">
-              选择分享方式
+              分享设置
             </h2>
             <p className="mt-1 text-[13px] text-ink/55">
               {baiduLocked
@@ -1960,6 +1963,28 @@ export default function TransferPage({ user }: { user: User }) {
                   : "公开链接无需提取码。加密链接会使用你填写的提取码。只分享当前这一层勾选的项目。"}
             </p>
             <div className="mt-4 space-y-2 text-sm">
+              <p className="font-medium text-ink">分享范围</p>
+              <label className="flex items-center gap-2">
+                <input
+                  type="radio"
+                  name="share-combine-mode"
+                  checked={shareMode === "separate"}
+                  onChange={() => setShareMode("separate")}
+                />
+                逐个分享（每个选项一条链接）
+              </label>
+              <label className="flex items-center gap-2">
+                <input
+                  type="radio"
+                  name="share-combine-mode"
+                  checked={shareMode === "combined"}
+                  onChange={() => setShareMode("combined")}
+                />
+                合并成一个链接
+              </label>
+            </div>
+            <div className="mt-4 space-y-2 text-sm">
+              <p className="font-medium text-ink">链接类型</p>
               <label className={`flex items-center gap-2 ${baiduLocked ? "text-ink/40" : ""}`}>
                 <input
                   type="radio"
