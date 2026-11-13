@@ -1,7 +1,7 @@
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import case, func, select
+from sqlalchemy import and_, case, func, select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -475,8 +475,8 @@ def _query_range_stats(
         "views": _day_metric_delta(
             session, account_ids, start_day, end_day, "view_total"
         ),
-        "transfers": _day_metric_delta(
-            session, account_ids, start_day, end_day, "transfer_total"
+        "transfers": _transfer_increment_sum(
+            session, account_ids, start_day, end_day, end
         ),
         "downloads": _day_metric_delta(
             session, account_ids, start_day, end_day, "download_total"
@@ -525,6 +525,42 @@ def _empty_stats(rank: str, page: int, size: int, start, end) -> dict:
         "rows": [],
         "series": {"dates": [], "lines": []},
     }
+
+
+def _transfer_increment_sum(
+    session: Session, account_ids: list[int], start_day, end_day, end: datetime
+) -> dict:
+    """Sum each active share's transfer increment. Removed shares are left out."""
+    if not account_ids:
+        return {"value": None, "from": None}
+    after_start = datetime(
+        start_day.year, start_day.month, start_day.day, tzinfo=SHANGHAI
+    ) + timedelta(days=1)
+    link_from = after_start.astimezone(timezone.utc)
+    end_at = _aware(end)
+    before_t = _day_field_subquery(account_ids, start_day, "transfer_count")
+    after_t = _day_field_subquery(account_ids, end_day, "transfer_count", upper=end)
+    increment = case(
+        (
+            before_t.c.value.is_not(None),
+            after_t.c.value - before_t.c.value,
+        ),
+        (
+            and_(ShareLink.created_at >= link_from, ShareLink.created_at <= end_at),
+            after_t.c.value,
+        ),
+        else_=None,
+    )
+    total = session.scalar(
+        select(func.sum(increment))
+        .select_from(ShareLink)
+        .outerjoin(before_t, before_t.c.share_link_id == ShareLink.id)
+        .outerjoin(after_t, after_t.c.share_link_id == ShareLink.id)
+        .where(ShareLink.account_id.in_(account_ids), ShareLink.status == "active")
+    )
+    if total is None:
+        return {"value": None, "from": None}
+    return {"value": int(total), "from": None}
 
 
 def _day_metric_delta(

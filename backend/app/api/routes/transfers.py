@@ -62,7 +62,7 @@ from app.schemas import (
 )
 from app.schemas.linked_rename import LinkedRenameIn, LinkedRenameOut
 from app.services.copying import MAX_RENAME_ATTEMPTS, next_copy_name, validate_targets
-from app.services.linked_rename import linked_rename, list_members, primary_member
+from app.services.linked_rename import linked_rename, list_members
 from app.services.transfers import clean_directory_label, normalize_directory
 
 router = APIRouter(tags=["transfers"])
@@ -317,12 +317,13 @@ def linked_rename_file(
     new_name = clean_name(body.name)
     current_name = clean_name(body.current_name)
     members = list_members(session, user.id)
-    primary = primary_member(members)
-    if primary is None:
+    primaries = [row for row in members if row.is_primary]
+    if not primaries:
         raise HTTPException(
             status_code=422, detail="请先在系统配置中设置关联重命名主目录"
         )
-    if body.account_id != primary.account_id:
+    candidates = [row for row in primaries if row.account_id == body.account_id]
+    if not candidates:
         raise HTTPException(status_code=422, detail="只能从主网盘目录发起关联重命名")
 
     adapters: dict[int, tuple] = {}
@@ -376,19 +377,30 @@ def linked_rename_file(
         except TransferFailed as exc:
             raise RuntimeError("重命名失败") from exc
 
-    # Warm adapters on the request thread before peer work fans out.
-    for member in members:
-        ensure(member.account_id)
-
-    # Ensure source is under primary directory listing
-    try:
-        primary_folders = list_folders(primary.account_id, primary.directory)
-    except RuntimeError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    if path not in {item[0] for item in primary_folders}:
+    matched = None
+    saw_listing = False
+    last_error: RuntimeError | None = None
+    for primary in candidates:
+        try:
+            primary_folders = list_folders(primary.account_id, primary.directory)
+        except RuntimeError as exc:
+            last_error = exc
+            continue
+        saw_listing = True
+        if path in {item[0] for item in primary_folders}:
+            matched = primary
+            break
+    if matched is None:
+        if not saw_listing and last_error is not None:
+            raise HTTPException(status_code=422, detail=str(last_error)) from last_error
         raise HTTPException(
             status_code=422, detail="请在主目录下选择要关联重命名的文件夹"
         )
+
+    # Warm adapters on the request thread before peer work fans out.
+    for member in members:
+        if member.group_order == matched.group_order:
+            ensure(member.account_id)
 
     try:
         result = linked_rename(
@@ -400,6 +412,7 @@ def linked_rename_file(
             new_name=new_name,
             list_folders=list_folders,
             rename=rename,
+            group_order=matched.group_order,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc

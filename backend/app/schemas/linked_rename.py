@@ -6,11 +6,12 @@ class LinkedRenameMemberIn(BaseModel):
     directory: str = Field(min_length=1, max_length=1024)
     label: str = Field(default="", max_length=512)
     is_primary: bool = False
+    group_order: int = Field(default=0, ge=0, le=50)
     sort_order: int = 0
 
 
 class LinkedRenameConfigIn(BaseModel):
-    members: list[LinkedRenameMemberIn] = Field(max_length=20)
+    members: list[LinkedRenameMemberIn] = Field(max_length=100)
 
 
 class LinkedRenameMemberOut(BaseModel):
@@ -19,6 +20,7 @@ class LinkedRenameMemberOut(BaseModel):
     directory: str
     label: str
     is_primary: bool
+    group_order: int
     sort_order: int
 
 

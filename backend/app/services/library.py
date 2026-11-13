@@ -55,11 +55,15 @@ def list_items(session: Session, user_id: int) -> list[LibraryItem]:
     return sorted(rows, key=lambda item: (int(item.prefix), item.prefix))
 
 
-def clean_export_name(name: str) -> str:
-    text = (name or "").strip()
-    text = re.sub(r"^\d+\s*", "", text)
-    text = text.split("#", 1)[0]
+def clean_title_markers(name: str) -> str:
+    """Drop `#集数` / `#完结` 等后缀，只保留剧名本身。"""
+    text = (name or "").strip().split("#", 1)[0]
     return re.sub(r"\s+", " ", text).strip()
+
+
+def clean_export_name(name: str) -> str:
+    text = re.sub(r"^\d+\s*", "", (name or "").strip())
+    return clean_title_markers(text)
 
 
 def library_xlsx(rows: list[LibraryItem]) -> bytes:
@@ -247,18 +251,19 @@ def import_rows(session: Session, user_id: int, rows: list[ImportRow]) -> Import
     skipped = 0
     now = datetime.now(timezone.utc)
     for row in rows:
-        parts = split_prefixed_name(row.name)
-        link = compose_link(row.url, row.password) if parts is not None else None
+        label = parse_folder_label(row.name)
+        link = compose_link(row.url, row.password) if label is not None else None
         parsed = parse_share_link(row.url.strip()) if link is not None else None
         if (
-            parts is None
+            label is None
             or link is None
             or parsed is None
             or parsed.provider not in _FIELDS
         ):
             skipped += 1
             continue
-        prefix, title = parts
+        prefix, title, finished, latest = label
+        title = clean_title_markers(title)
         field = _FIELDS[parsed.provider]
         item = existing.get(prefix)
         if item is None:
@@ -266,6 +271,8 @@ def import_rows(session: Session, user_id: int, rows: list[ImportRow]) -> Import
                 user_id=user_id,
                 prefix=prefix,
                 name=title,
+                finished=bool(finished),
+                latest_episode=latest,
                 xunlei_url="",
                 quark_url="",
                 baidu_url="",
@@ -280,6 +287,13 @@ def import_rows(session: Session, user_id: int, rows: list[ImportRow]) -> Import
         changed = False
         if not item.name and title:
             item.name = title
+            changed = True
+        if latest is not None and item.latest_episode != latest:
+            item.previous_episode = item.latest_episode
+            item.latest_episode = latest
+            changed = True
+        if finished and not item.finished:
+            item.finished = True
             changed = True
         if getattr(item, field) != link:
             setattr(item, field, link)

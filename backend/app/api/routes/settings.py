@@ -152,6 +152,7 @@ def _member_out(row) -> LinkedRenameMemberOut:
         directory=row.directory,
         label=row.label,
         is_primary=bool(row.is_primary),
+        group_order=row.group_order,
         sort_order=row.sort_order,
     )
 
@@ -161,37 +162,49 @@ def _validate_linked_members(
 ) -> list[MemberDraft]:
     if not members:
         return []
-    primaries = [row for row in members if row.is_primary]
-    if len(primaries) != 1:
-        raise HTTPException(status_code=422, detail="需要且只能设置一个主目录")
-    if len(members) < 2:
-        raise HTTPException(status_code=422, detail="请至少再添加一个关联目录")
-    drafts: list[MemberDraft] = []
+    grouped: dict[int, list[tuple[int, LinkedRenameMemberIn]]] = {}
     for index, member in enumerate(members):
-        account = get_for_user(session, user.id, member.account_id)
-        if account is None:
-            raise HTTPException(
-                status_code=422, detail=f"第 {index + 1} 条关联目录的账号不存在"
+        grouped.setdefault(member.group_order, []).append((index, member))
+    drafts: list[MemberDraft] = []
+    seen_primaries: dict[tuple[int, str], int] = {}
+    for group_order in sorted(grouped):
+        rows = grouped[group_order]
+        label = f"第 {group_order + 1} 组"
+        primaries = [item for item in rows if item[1].is_primary]
+        if len(primaries) != 1:
+            raise HTTPException(status_code=422, detail=f"{label}需要且只能设置一个主目录")
+        if len(rows) < 2:
+            raise HTTPException(status_code=422, detail=f"{label}请至少再添加一个关联目录")
+        for position, (_index, member) in enumerate(rows):
+            account = get_for_user(session, user.id, member.account_id)
+            place = f"{label}第 {position + 1} 条"
+            if account is None:
+                raise HTTPException(status_code=422, detail=f"{place}关联目录的账号不存在")
+            if account.provider not in {"baidu", "quark", "xunlei"}:
+                raise HTTPException(status_code=422, detail=f"{place}关联目录的账号暂未开放")
+            try:
+                directory = normalize_directory(member.directory)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=f"{place}关联目录无效") from exc
+            if member.is_primary:
+                key = (member.account_id, directory)
+                previous = seen_primaries.get(key)
+                if previous is not None:
+                    raise HTTPException(
+                        status_code=422,
+                        detail=f"{label}的主目录与第 {previous + 1} 组重复",
+                    )
+                seen_primaries[key] = group_order
+            drafts.append(
+                MemberDraft(
+                    account_id=member.account_id,
+                    directory=directory,
+                    label=member.label,
+                    is_primary=bool(member.is_primary),
+                    sort_order=position,
+                    group_order=group_order,
+                )
             )
-        if account.provider not in {"baidu", "quark", "xunlei"}:
-            raise HTTPException(
-                status_code=422, detail=f"第 {index + 1} 条关联目录的账号暂未开放"
-            )
-        try:
-            directory = normalize_directory(member.directory)
-        except ValueError as exc:
-            raise HTTPException(
-                status_code=422, detail=f"第 {index + 1} 条关联目录无效"
-            ) from exc
-        drafts.append(
-            MemberDraft(
-                account_id=member.account_id,
-                directory=directory,
-                label=member.label,
-                is_primary=bool(member.is_primary),
-                sort_order=member.sort_order if member.sort_order else index,
-            )
-        )
     return drafts
 
 

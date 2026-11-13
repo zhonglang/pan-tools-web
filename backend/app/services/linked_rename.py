@@ -20,6 +20,7 @@ class MemberDraft:
     label: str
     is_primary: bool
     sort_order: int
+    group_order: int = 0
 
 
 @dataclass
@@ -43,6 +44,7 @@ def list_members(session: Session, user_id: int) -> list[LinkedRenameMember]:
             select(LinkedRenameMember)
             .where(LinkedRenameMember.user_id == user_id)
             .order_by(
+                LinkedRenameMember.group_order,
                 LinkedRenameMember.is_primary.desc(),
                 LinkedRenameMember.sort_order,
                 LinkedRenameMember.id,
@@ -58,7 +60,7 @@ def replace_members(
         delete(LinkedRenameMember).where(LinkedRenameMember.user_id == user_id)
     )
     now = datetime.now(timezone.utc)
-    for index, draft in enumerate(drafts):
+    for draft in drafts:
         session.add(
             LinkedRenameMember(
                 user_id=user_id,
@@ -66,7 +68,8 @@ def replace_members(
                 directory=normalize_directory(draft.directory),
                 label=(draft.label or "").strip(),
                 is_primary=bool(draft.is_primary),
-                sort_order=draft.sort_order if draft.sort_order else index,
+                group_order=draft.group_order,
+                sort_order=draft.sort_order,
                 created_at=now,
                 updated_at=now,
             )
@@ -123,9 +126,25 @@ def linked_rename(
     new_name: str,
     list_folders: DirLister,
     rename: Renamer,
+    group_order: int | None = None,
 ) -> LinkedRenameResult:
     members = list_members(session, user_id)
-    primary = primary_member(members)
+    if group_order is None:
+        matched = next(
+            (
+                row
+                for row in members
+                if row.is_primary and row.account_id == account_id
+            ),
+            None,
+        )
+        if matched is None:
+            if primary_member(members) is None:
+                raise ValueError("请先在系统配置中设置关联重命名主目录")
+            raise ValueError("只能从主网盘目录发起关联重命名")
+        group_order = matched.group_order
+    group = [row for row in members if row.group_order == group_order]
+    primary = next((row for row in group if row.is_primary), None)
     if primary is None:
         raise ValueError("请先在系统配置中设置关联重命名主目录")
     if primary.account_id != account_id:
@@ -140,7 +159,7 @@ def linked_rename(
     result.renamed += 1
     apply_episode_from_folder_name(session, user_id, new_name)
 
-    peers = [row for row in members if not row.is_primary]
+    peers = [row for row in group if not row.is_primary]
     if not peers:
         return result
 

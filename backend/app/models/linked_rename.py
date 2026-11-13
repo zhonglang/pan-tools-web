@@ -15,6 +15,7 @@ class LinkedRenameMember(Base):
     directory: Mapped[str] = mapped_column(String(1024))
     label: Mapped[str] = mapped_column(String(512), default="")
     is_primary: Mapped[bool] = mapped_column(Boolean, default=False)
+    group_order: Mapped[int] = mapped_column(Integer, default=0)
     sort_order: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)

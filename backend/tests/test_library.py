@@ -40,6 +40,42 @@ def test_numeric_prefix_keeps_width_and_sorts_by_value(client):
     assert [item["prefix"] for item in imported.json()["items"]] == ["001", "2", "10"]
 
 
+def test_import_strips_hash_suffix_from_name(client):
+    register(client)
+    imported = client.post(
+        "/api/library/import",
+        json={
+            "rows": [
+                {"name": "009 朝朝入梦#59", "url": "https://pan.baidu.com/s/1x", "password": ""},
+                {"name": "010 朝云潜行#完结", "url": "https://pan.quark.cn/s/y", "password": ""},
+                {
+                    "name": "011 测试#完结#42",
+                    "url": "https://pan.xunlei.com/s/z?pwd=ab12#",
+                    "password": "ab12",
+                },
+                {
+                    "name": "012 13号仓库#5",
+                    "url": "https://pan.baidu.com/s/1ware",
+                    "password": "",
+                },
+            ]
+        },
+    )
+    assert imported.status_code == 200
+    by_prefix = {item["prefix"]: item for item in imported.json()["items"]}
+    assert by_prefix["009"]["name"] == "朝朝入梦"
+    assert by_prefix["009"]["latest_episode"] == 59
+    assert by_prefix["009"]["finished"] is False
+    assert by_prefix["010"]["name"] == "朝云潜行"
+    assert by_prefix["010"]["latest_episode"] is None
+    assert by_prefix["010"]["finished"] is True
+    assert by_prefix["011"]["name"] == "测试"
+    assert by_prefix["011"]["latest_episode"] == 42
+    assert by_prefix["011"]["finished"] is True
+    assert by_prefix["012"]["name"] == "13号仓库"
+    assert by_prefix["012"]["latest_episode"] == 5
+
+
 def test_rows_without_a_prefix_or_pan_link_are_skipped(client):
     register(client)
     imported = client.post("/api/library/import", json={"rows": [

@@ -67,7 +67,43 @@ def test_linked_rename_settings_roundtrip(client):
     assert len(body) == 2
     assert body[0]["is_primary"] is True
     assert body[0]["directory"] == "/漫剧"
+    assert body[0]["group_order"] == 0
     assert body[1]["account_id"] == peer_id
+
+
+def test_linked_rename_settings_keep_multiple_groups(client):
+    register(client, email="linked-groups@example.com")
+    first_id, _ = bind(client, email="linked-groups@example.com", nickname="主一")
+    second_id, _ = bind(client, email="linked-groups@example.com", nickname="从一", provider="xunlei")
+    third_id, _ = bind(client, email="linked-groups@example.com", nickname="主二", provider="quark")
+    saved = client.put(
+        "/api/settings/linked-rename",
+        json={
+            "members": [
+                {"account_id": first_id, "directory": "/A", "label": "主一", "is_primary": True, "group_order": 0},
+                {"account_id": second_id, "directory": "/B", "label": "从一", "is_primary": False, "group_order": 0},
+                {"account_id": third_id, "directory": "/C", "label": "主二", "is_primary": True, "group_order": 1},
+                {"account_id": second_id, "directory": "/D", "label": "从二", "is_primary": False, "group_order": 1},
+            ]
+        },
+    )
+    assert saved.status_code == 200
+    members = saved.json()["members"]
+    assert [row["group_order"] for row in members] == [0, 0, 1, 1]
+    assert [row["is_primary"] for row in members] == [True, False, True, False]
+    assert [row["directory"] for row in members] == ["/A", "/B", "/C", "/D"]
+
+    rejected = client.put(
+        "/api/settings/linked-rename",
+        json={
+            "members": [
+                {"account_id": first_id, "directory": "/A", "is_primary": True, "group_order": 0},
+                {"account_id": second_id, "directory": "/B", "is_primary": True, "group_order": 0},
+            ]
+        },
+    )
+    assert rejected.status_code == 422
+    assert "第 1 组" in rejected.json()["detail"]
 
 
 def test_linked_rename_service_renames_peers_by_prefix(client):
@@ -114,6 +150,54 @@ def test_linked_rename_service_renames_peers_by_prefix(client):
         assert result.skipped == 0
         assert result.failed == 0
 
+    assert renamed == [
+        (primary_id, "/A/src", "009 朝朝入梦#60"),
+        (peer_id, "/B/p1", "009 朝朝入梦#60"),
+    ]
+
+
+def test_linked_rename_only_touches_the_matching_group(client):
+    register(client, email="linked-isolate@example.com")
+    primary_id, user_id = bind(client, email="linked-isolate@example.com", nickname="主")
+    peer_id, _ = bind(client, email="linked-isolate@example.com", nickname="从", provider="quark")
+    other_id, _ = bind(client, email="linked-isolate@example.com", nickname="另一组", provider="xunlei")
+    with client.app.state.session_factory() as session:
+        replace_members(
+            session,
+            user_id,
+            [
+                MemberDraft(primary_id, "/A", "主一", True, 0, 0),
+                MemberDraft(peer_id, "/B", "从一", False, 1, 0),
+                MemberDraft(other_id, "/C", "主二", True, 0, 1),
+                MemberDraft(peer_id, "/D", "从二", False, 1, 1),
+            ],
+        )
+        session.commit()
+
+    renamed: list[tuple[int, str, str]] = []
+    folders = {
+        peer_id: {
+            "/B": [("/B/p1", "009 旧名")],
+            "/D": [("/D/p1", "009 另一组")],
+        }
+    }
+
+    with client.app.state.session_factory() as session:
+        result = linked_rename(
+            session,
+            user_id,
+            account_id=primary_id,
+            path="/A/src",
+            current_name="009 朝朝入梦#59",
+            new_name="009 朝朝入梦#60",
+            list_folders=lambda aid, directory: folders.get(aid, {}).get(directory, []),
+            rename=lambda aid, path, name: renamed.append((aid, path, name)),
+            group_order=0,
+        )
+
+    assert result.renamed == 2
+    assert result.skipped == 0
+    assert ("/D/p1", "009 朝朝入梦#60") not in [(item[1], item[2]) for item in renamed]
     assert renamed == [
         (primary_id, "/A/src", "009 朝朝入梦#60"),
         (peer_id, "/B/p1", "009 朝朝入梦#60"),

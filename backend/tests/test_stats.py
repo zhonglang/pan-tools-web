@@ -322,7 +322,7 @@ def test_range_summary_uses_account_stat_days(client):
     body = response.json()
     assert body["rank"] == "range"
     assert body["total"] == 1  # excludes start-day create on 9/1
-    assert body["transfers"]["value"] == 15
+    assert body["transfers"]["value"] is None
     assert body["views"]["value"] == 15
     assert body["downloads"]["value"] == 5
     assert body["dates"][0] == "2026-09-01"
@@ -401,7 +401,9 @@ def test_range_summary_skips_accounts_missing_day_rows(client):
         session.commit()
     response = client.get("/api/stats", params={"start": "2026-09-01", "end": "2026-09-10"})
     assert response.status_code == 200
-    assert response.json()["transfers"]["value"] == 15
+    body = response.json()
+    assert body["views"]["value"] == 10
+    assert body["transfers"]["value"] is None
 
 
 def test_range_rank_paginates_snapshot_deltas(client):
@@ -488,7 +490,7 @@ def test_range_rank_paginates_snapshot_deltas(client):
     assert len(page2["rows"]) == 2
     assert page2["rows"][-1]["transfers"] is None
     assert page2["rows"][-1]["transfer_delta"] is None
-    assert week["summary"]["transfers"]["value"] == 150
+    assert week["summary"]["transfers"]["value"] == 165
 
 
 def test_range_rank_new_link_delta_equals_end_stock(client):
@@ -577,6 +579,106 @@ def test_range_rank_new_link_delta_equals_end_stock(client):
     assert by_name["新分享"]["transfer_delta"] == 10
     assert by_name["新分享"]["views"] == 50
     assert by_name["新分享"]["downloads"] == 2
+
+
+def test_range_transfer_total_sums_active_increments(client):
+    user_id, account_id = register(client, email="increment-sum@example.com")
+    with client.app.state.session_factory() as session:
+        kept = ShareLink(
+            user_id=user_id,
+            account_id=account_id,
+            baidu_share_id="kept",
+            name="仍在列表",
+            path="/仍在列表",
+            url="https://pan.baidu.com/s/1kept",
+            status="active",
+            transfer_count=30,
+            created_at=BEFORE - timedelta(days=2),
+        )
+        born = ShareLink(
+            user_id=user_id,
+            account_id=account_id,
+            baidu_share_id="born",
+            name="区间新建",
+            path="/区间新建",
+            url="https://pan.baidu.com/s/1born",
+            status="active",
+            transfer_count=4,
+            created_at=INSIDE_EARLY,
+        )
+        gone = ShareLink(
+            user_id=user_id,
+            account_id=account_id,
+            baidu_share_id="gone",
+            name="已移出",
+            path="/已移出",
+            url="https://pan.baidu.com/s/1gone",
+            status="removed",
+            transfer_count=610,
+            created_at=BEFORE - timedelta(days=3),
+        )
+        session.add_all([kept, born, gone])
+        session.flush()
+        session.add_all(
+            [
+                ShareStatSnapshot(
+                    share_link_id=kept.id,
+                    account_id=account_id,
+                    transfer_count=20,
+                    view_count=1,
+                    download_count=0,
+                    taken_at=BEFORE,
+                ),
+                ShareStatSnapshot(
+                    share_link_id=kept.id,
+                    account_id=account_id,
+                    transfer_count=30,
+                    view_count=2,
+                    download_count=0,
+                    taken_at=INSIDE_LATE,
+                ),
+                ShareStatSnapshot(
+                    share_link_id=born.id,
+                    account_id=account_id,
+                    transfer_count=4,
+                    view_count=1,
+                    download_count=0,
+                    taken_at=INSIDE_LATE,
+                ),
+                ShareStatSnapshot(
+                    share_link_id=gone.id,
+                    account_id=account_id,
+                    transfer_count=600,
+                    view_count=1,
+                    download_count=0,
+                    taken_at=BEFORE,
+                ),
+                AccountStatDay(
+                    account_id=account_id,
+                    stat_date=date(2026, 9, 21),
+                    transfer_total=620,
+                    view_total=2,
+                    download_total=0,
+                    link_total=2,
+                    updated_at=NOW,
+                ),
+                AccountStatDay(
+                    account_id=account_id,
+                    stat_date=date(2026, 9, 22),
+                    transfer_total=34,
+                    view_total=3,
+                    download_total=0,
+                    link_total=2,
+                    updated_at=NOW,
+                ),
+            ]
+        )
+        session.commit()
+        account = session.get(PanAccount, account_id)
+        start, end = date_bounds("2026-09-21", "2026-09-22", NOW)
+        body = query_stats(session, [account], NOW, "range", 1, start, end)
+    assert body["summary"]["transfers"]["value"] == 14
+    assert body["summary"]["views"]["value"] == 1
 
 
 def test_past_end_date_includes_the_whole_shanghai_day():

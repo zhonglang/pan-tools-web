@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { api, type PanAccount } from "../api";
+import { api, type LinkedRenameMember, type PanAccount } from "../api";
 import FolderPicker, { type FolderCrumb } from "../components/FolderPicker";
 import PageHeader from "../components/PageHeader";
 
@@ -12,7 +12,36 @@ type DraftSource = {
   is_primary?: boolean;
 };
 
-type PickerTarget = { kind: "sync" | "linked"; index: number };
+type PickerTarget = { kind: "sync"; index: number } | { kind: "linked"; group: number; index: number };
+
+function membersToGroups(rows: LinkedRenameMember[]): DraftSource[][] {
+  const buckets = new Map<number, DraftSource[]>();
+  const ordered = [...rows].sort(
+    (a, b) => a.group_order - b.group_order || Number(b.is_primary) - Number(a.is_primary) || a.sort_order - b.sort_order,
+  );
+  for (const row of ordered) {
+    const list = buckets.get(row.group_order) ?? [];
+    list.push({
+      key: String(row.id),
+      account_id: row.account_id,
+      directory: row.directory,
+      label: row.label,
+      is_primary: row.is_primary,
+      trail:
+        row.directory === "/"
+          ? [{ name: "根目录", path: "/" }]
+          : [
+              { name: "根目录", path: "/" },
+              {
+                name: row.label.split(" / ").filter(Boolean).at(-1) || "已选目录",
+                path: row.directory,
+              },
+            ],
+    });
+    buckets.set(row.group_order, list);
+  }
+  return [...buckets.values()];
+}
 
 function providerLabel(provider: string) {
   if (provider === "quark") return "夸克";
@@ -81,7 +110,8 @@ export default function SettingsPage() {
   const [xunleiPassword, setXunleiPassword] = useState("");
   const [accounts, setAccounts] = useState<PanAccount[]>([]);
   const [sources, setSources] = useState<DraftSource[]>([]);
-  const [linkedMembers, setLinkedMembers] = useState<DraftSource[]>([]);
+  const [linkedGroups, setLinkedGroups] = useState<DraftSource[][]>([]);
+  const [collapsedGroups, setCollapsedGroups] = useState<Set<number>>(new Set());
   const [picking, setPicking] = useState<PickerTarget | null>(null);
   const [error, setError] = useState("");
   const [saved, setSaved] = useState("");
@@ -116,7 +146,9 @@ export default function SettingsPage() {
         setXunleiPassword(passwords.xunlei_password ?? "");
         setAccounts(accountRows);
         setSources(syncRows.length ? rowsToDrafts(syncRows) : []);
-        setLinkedMembers(linked.members.length ? rowsToDrafts(linked.members) : []);
+        const groups = linked.members.length ? membersToGroups(linked.members) : [];
+        setLinkedGroups(groups);
+        setCollapsedGroups(new Set(groups.map((_, index) => index)));
       })
       .catch((caught: Error) => setError(caught.message))
       .finally(() => setLoading(false));
@@ -170,29 +202,39 @@ export default function SettingsPage() {
     setError("");
     setLinkedSaved("");
     try {
-      if (linkedMembers.length === 0) {
+      const filled = linkedGroups.filter((group) => group.length > 0);
+      if (filled.length === 0) {
         const savedRows = await api.saveLinkedRenameConfig([]);
-        setLinkedMembers(rowsToDrafts(savedRows.members));
+        setLinkedGroups(savedRows.members.length ? membersToGroups(savedRows.members) : []);
         setLinkedSaved("已清空关联重命名配置");
         return;
       }
-      for (const [index, source] of linkedMembers.entries()) {
-        if (source.account_id === "") throw new Error(`关联第 ${index + 1} 条请选择账号`);
-        if (!source.directory.trim()) throw new Error(`关联第 ${index + 1} 条请选择目录`);
-      }
-      if (!linkedMembers.some((row) => row.is_primary)) {
-        throw new Error("请指定一个主目录");
+      for (const [groupIndex, group] of filled.entries()) {
+        const title = `第 ${groupIndex + 1} 组`;
+        for (const [index, source] of group.entries()) {
+          if (source.account_id === "") throw new Error(`${title}第 ${index + 1} 条请选择账号`);
+          if (!source.directory.trim()) throw new Error(`${title}第 ${index + 1} 条请选择目录`);
+        }
+        if (group.filter((row) => row.is_primary).length !== 1) {
+          throw new Error(`${title}需要且只能设置一个主目录`);
+        }
+        if (group.length < 2) {
+          throw new Error(`${title}请至少再添加一个关联目录`);
+        }
       }
       const savedRows = await api.saveLinkedRenameConfig(
-        linkedMembers.map((source, index) => ({
-          account_id: Number(source.account_id),
-          directory: source.directory,
-          label: source.label.trim(),
-          is_primary: Boolean(source.is_primary),
-          sort_order: index,
-        })),
+        filled.flatMap((group, groupIndex) =>
+          group.map((source, index) => ({
+            account_id: Number(source.account_id),
+            directory: source.directory,
+            label: source.label.trim(),
+            is_primary: Boolean(source.is_primary),
+            group_order: groupIndex,
+            sort_order: index,
+          })),
+        ),
       );
-      setLinkedMembers(rowsToDrafts(savedRows.members));
+      setLinkedGroups(membersToGroups(savedRows.members));
       setLinkedSaved("关联重命名配置已保存");
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "保存失败");
@@ -201,8 +243,11 @@ export default function SettingsPage() {
     }
   }
 
-  const activeList = picking?.kind === "linked" ? linkedMembers : sources;
-  const pickingRow = picking ? activeList[picking.index] : null;
+  const pickingRow = picking
+    ? picking.kind === "linked"
+      ? linkedGroups[picking.group]?.[picking.index]
+      : sources[picking.index]
+    : null;
   const pickingAccount =
     pickingRow && pickingRow.account_id !== ""
       ? accounts.find((row) => row.id === pickingRow.account_id)
@@ -213,6 +258,7 @@ export default function SettingsPage() {
     index: number,
     kind: "sync" | "linked",
     onChange: (updater: (rows: DraftSource[]) => DraftSource[]) => void,
+    groupIndex?: number,
   ) {
     const account = source.account_id === "" ? undefined : accounts.find((row) => row.id === source.account_id);
     return (
@@ -224,7 +270,15 @@ export default function SettingsPage() {
           <button
             type="button"
             className="text-sm text-[#b42318]"
-            onClick={() => onChange((rows) => rows.filter((_, i) => i !== index))}
+            onClick={() =>
+              onChange((rows) => {
+                const next = rows.filter((_, i) => i !== index);
+                if (source.is_primary && next.length > 0 && !next.some((row) => row.is_primary)) {
+                  next[0] = { ...next[0], is_primary: true };
+                }
+                return next;
+              })
+            }
           >
             删除
           </button>
@@ -233,7 +287,7 @@ export default function SettingsPage() {
           <label className="flex items-center gap-2 text-sm text-ink">
             <input
               type="radio"
-              name="linked-primary"
+              name={`linked-primary-${groupIndex ?? 0}`}
               checked={Boolean(source.is_primary)}
               disabled={loading}
               onChange={() =>
@@ -287,7 +341,9 @@ export default function SettingsPage() {
               type="button"
               className="btn btn-secondary shrink-0 disabled:opacity-50"
               disabled={loading || source.account_id === ""}
-              onClick={() => setPicking({ kind, index })}
+              onClick={() =>
+                setPicking(kind === "linked" ? { kind, group: groupIndex ?? 0, index } : { kind: "sync", index })
+              }
             >
               选择
             </button>
@@ -422,25 +478,119 @@ export default function SettingsPage() {
       {tab === "linked" ? (
         <section>
           <p className="mb-3 text-sm text-[#667085]">
-            指定一个主目录和若干关联目录。在转存页主目录下使用「关联重命名」时，会按文件夹名开头的数字序号，把同组其他目录里对应项改成相同名字。
+            可以配置多组。每一组指定一个主目录和若干关联目录。在转存页进入某一组的主目录后使用「关联重命名」，只会按文件夹名开头的数字序号，改这一组其他目录里的对应项。
           </p>
           {linkedSaved ? <p className="mb-4 text-sm text-[#067647]">{linkedSaved}</p> : null}
           <div className="space-y-4 rounded-2xl border border-line bg-white p-5">
-            {linkedMembers.length === 0 ? <p className="text-sm text-[#667085]">还没有关联配置。</p> : null}
-            {linkedMembers.map((source, index) => renderDirCard(source, index, "linked", setLinkedMembers))}
+            {linkedGroups.length === 0 ? <p className="text-sm text-[#667085]">还没有关联配置。</p> : null}
+            {linkedGroups.map((group, groupIndex) => {
+              const collapsed = collapsedGroups.has(groupIndex);
+              const primary = group.find((row) => row.is_primary) ?? group[0];
+              const summary = primary?.label.trim() || primary?.directory || "未选择目录";
+              return (
+                <div key={group[0]?.key ?? groupIndex} className="rounded-xl border border-line bg-[#f8fafc] p-4">
+                  <div className="flex items-center justify-between gap-3">
+                    <button
+                      type="button"
+                      className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                      aria-expanded={!collapsed}
+                      aria-label={`${collapsed ? "展开" : "收起"}第 ${groupIndex + 1} 组`}
+                      onClick={() =>
+                        setCollapsedGroups((current) => {
+                          const next = new Set(current);
+                          if (next.has(groupIndex)) next.delete(groupIndex);
+                          else next.add(groupIndex);
+                          return next;
+                        })
+                      }
+                    >
+                      <svg
+                        width="16"
+                        height="16"
+                        viewBox="0 0 18 18"
+                        fill="none"
+                        aria-hidden="true"
+                        className={`shrink-0 text-ink/50 ${collapsed ? "-rotate-90" : ""}`}
+                      >
+                        <path
+                          d="M4.5 7 9 11.5 13.5 7"
+                          stroke="currentColor"
+                          strokeWidth="1.5"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        />
+                      </svg>
+                      <span className="shrink-0 text-sm font-medium text-ink">第 {groupIndex + 1} 组</span>
+                      {collapsed ? <span className="truncate text-sm text-[#667085]">{summary}</span> : null}
+                    </button>
+                    <button
+                      type="button"
+                      className="shrink-0 text-sm text-[#b42318]"
+                      onClick={() => {
+                        setLinkedGroups((groups) => groups.filter((_, i) => i !== groupIndex));
+                        setCollapsedGroups((current) => {
+                          const next = new Set<number>();
+                          for (const index of current) {
+                            if (index < groupIndex) next.add(index);
+                            else if (index > groupIndex) next.add(index - 1);
+                          }
+                          return next;
+                        });
+                      }}
+                    >
+                      删除本组
+                    </button>
+                  </div>
+                  {collapsed ? null : (
+                    <div className="mt-3 space-y-3">
+                      {group.map((source, index) =>
+                        renderDirCard(
+                          source,
+                          index,
+                          "linked",
+                          (updater) =>
+                            setLinkedGroups((groups) =>
+                              groups.map((rows, i) => (i === groupIndex ? updater(rows) : rows)),
+                            ),
+                          groupIndex,
+                        ),
+                      )}
+                      <button
+                        type="button"
+                        className="btn btn-secondary disabled:opacity-50"
+                        disabled={loading || driveAccounts.length === 0}
+                        onClick={() => {
+                          setCollapsedGroups((current) => {
+                            const next = new Set(current);
+                            next.delete(groupIndex);
+                            return next;
+                          });
+                          setLinkedGroups((groups) =>
+                            groups.map((rows, i) =>
+                              i === groupIndex
+                                ? [...rows, newDraft(driveAccounts[0]?.id ?? "", rows.length === 0)]
+                                : rows,
+                            ),
+                          );
+                        }}
+                      >
+                        添加目录
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
             <div className="flex flex-wrap gap-2">
               <button
                 type="button"
                 className="btn btn-secondary disabled:opacity-50"
                 disabled={loading || driveAccounts.length === 0}
                 onClick={() =>
-                  setLinkedMembers((rows) => [
-                    ...rows,
-                    newDraft(driveAccounts[0]?.id ?? "", rows.length === 0),
-                  ])
+                  setLinkedGroups((groups) => [...groups, [newDraft(driveAccounts[0]?.id ?? "", true)]])
                 }
               >
-                添加目录
+                添加一组
               </button>
               <button
                 type="button"
@@ -477,8 +627,10 @@ export default function SettingsPage() {
                     }
                   : row,
               );
-            if (picking.kind === "linked") setLinkedMembers(apply);
-            else setSources(apply);
+            if (picking.kind === "linked") {
+              const groupIndex = picking.group;
+              setLinkedGroups((groups) => groups.map((rows, i) => (i === groupIndex ? apply(rows) : rows)));
+            } else setSources(apply);
             setPicking(null);
           }}
           onCreated={() => undefined}

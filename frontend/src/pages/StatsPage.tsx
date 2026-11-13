@@ -217,7 +217,7 @@ export default function StatsPage({ user }: { user: User }) {
         {
           label: "总转存",
           value: metricText(stats.transfers.value),
-          note: ranged ? (stats.transfers.value == null ? "日表不足，暂无水位差" : "区间水位差") : "当前累计",
+          note: ranged ? (stats.transfers.value == null ? "暂无转存增量" : "转存增量之和") : "当前累计",
           tone: "#9a3412",
         },
         {

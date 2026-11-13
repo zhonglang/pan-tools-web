@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { Link, useNavigate } from "react-router-dom";
 import {
   api,
@@ -228,6 +229,53 @@ function FileIcon() {
   );
 }
 
+function FileNameLabel({ name, icon, children }: { name: string; icon: ReactNode; children?: ReactNode }) {
+  const textRef = useRef<HTMLSpanElement>(null);
+  const [tip, setTip] = useState<{ left: number; top: number } | null>(null);
+
+  useEffect(() => {
+    if (!tip) return;
+    const hide = () => setTip(null);
+    window.addEventListener("scroll", hide, true);
+    window.addEventListener("resize", hide);
+    return () => {
+      window.removeEventListener("scroll", hide, true);
+      window.removeEventListener("resize", hide);
+    };
+  }, [tip]);
+
+  return (
+    <span
+      className="flex min-w-0 flex-1 items-center gap-1.5"
+      onMouseEnter={(event) => {
+        const text = textRef.current;
+        if (!text || text.scrollWidth <= text.clientWidth + 1) return;
+        const rect = event.currentTarget.getBoundingClientRect();
+        setTip({ left: rect.left, top: rect.bottom + 6 });
+      }}
+      onMouseLeave={() => setTip(null)}
+    >
+      <span className="shrink-0">{icon}</span>
+      <span ref={textRef} className="min-w-0 flex-1 truncate font-medium text-[#1f2430]">
+        {name}
+      </span>
+      {children}
+      {tip
+        ? createPortal(
+            <span
+              role="tooltip"
+              className="pointer-events-none fixed z-[80] max-w-lg break-all rounded-lg bg-[#1f2430] px-2.5 py-1.5 text-xs font-medium leading-5 text-white shadow-lg"
+              style={{ left: tip.left, top: tip.top }}
+            >
+              {name}
+            </span>,
+            document.body,
+          )
+        : null}
+    </span>
+  );
+}
+
 function CopyIcon() {
   return (
     <svg viewBox="0 0 24 24" className="h-5 w-5" fill="none" aria-hidden="true">
@@ -278,7 +326,7 @@ export default function TransferPage({ user }: { user: User }) {
   const [renameTarget, setRenameTarget] = useState<DirEntry | null>(null);
   const [renameValue, setRenameValue] = useState("");
   const [linkedRename, setLinkedRename] = useState(false);
-  const [linkedPrimary, setLinkedPrimary] = useState<LinkedRenameMember | null>(null);
+  const [linkedPrimaries, setLinkedPrimaries] = useState<LinkedRenameMember[]>([]);
   const [notice, setNotice] = useState("");
   const renameLock = useRef(false);
   const renameTargetRef = useRef<DirEntry | null>(null);
@@ -370,9 +418,9 @@ export default function TransferPage({ user }: { user: User }) {
     api
       .linkedRenameConfig()
       .then((config) => {
-        setLinkedPrimary(config.members.find((row) => row.is_primary) ?? null);
+        setLinkedPrimaries(config.members.filter((row) => row.is_primary));
       })
-      .catch(() => setLinkedPrimary(null));
+      .catch(() => setLinkedPrimaries([]));
     if (!user.paid_features) return;
     api
       .sharePasswords()
@@ -678,10 +726,9 @@ export default function TransferPage({ user }: { user: User }) {
     }
   }
 
-  const onPrimaryLinkedDir =
-    linkedPrimary != null &&
-    accountId === linkedPrimary.account_id &&
-    directory === linkedPrimary.directory;
+  const onPrimaryLinkedDir = linkedPrimaries.some(
+    (row) => accountId === row.account_id && directory === row.directory,
+  );
 
   async function confirmDelete() {
     if (accountId === null || deleteTarget === null || busyPath) return;
@@ -1245,8 +1292,10 @@ export default function TransferPage({ user }: { user: User }) {
                             selected === entry.path ? "bg-muted" : "bg-white group-hover:bg-[#fafafa]"
                           }`}
                         >
-                          <span className="flex min-w-0 items-center gap-1.5">
-                            <span className="shrink-0">{entry.is_dir ? <FolderIcon /> : <FileIcon />}</span>
+                          <span className="flex w-full min-w-0 items-center gap-1.5">
+                            {renameTarget?.path === entry.path ? (
+                              <span className="shrink-0">{entry.is_dir ? <FolderIcon /> : <FileIcon />}</span>
+                            ) : null}
                             {renameTarget?.path === entry.path ? (
                               <input
                                 autoFocus
@@ -1278,10 +1327,7 @@ export default function TransferPage({ user }: { user: User }) {
                                 }`}
                               />
                             ) : (
-                              <>
-                                <span className="min-w-0 flex-1 truncate font-medium text-[#1f2430]" title={entry.name}>
-                                  {entry.name}
-                                </span>
+                              <FileNameLabel name={entry.name} icon={entry.is_dir ? <FolderIcon /> : <FileIcon />}>
                                 <button
                                   type="button"
                                   aria-label={`复制名称 ${entry.name}`}
@@ -1298,7 +1344,7 @@ export default function TransferPage({ user }: { user: User }) {
                                 >
                                   <CopyIcon />
                                 </button>
-                              </>
+                              </FileNameLabel>
                             )}
                             {busyPath === entry.path ? <Spinner /> : null}
                           </span>

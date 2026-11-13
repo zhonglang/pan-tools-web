@@ -171,6 +171,7 @@ export type LinkedRenameMember = {
   directory: string;
   label: string;
   is_primary: boolean;
+  group_order: number;
   sort_order: number;
 };
 
