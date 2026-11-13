@@ -610,15 +610,16 @@ class QuarkAdapter:
         name: str | None = None,
         *,
         sleeper: Callable[[float], None] | None = None,
+        file_ids: list[str] | None = None,
     ) -> tuple[str, str]:
         wait = sleeper or time.sleep
-        fid = _fid(path or "")
-        if fid == "0":
+        ids = list(file_ids) if file_ids is not None else [_fid(path or "")]
+        if not ids or any(not item or item == "0" for item in ids):
             raise TransferFailed()
         expired_type = {"0": 1, "1": 3, "7": 2, "30": 4}.get(period, 1)
         code = (password or "").strip()
         body = {
-            "fid_list": [fid],
+            "fid_list": ids,
             "title": name or "分享",
             "url_type": 2 if code else 1,
             "expired_type": expired_type,

@@ -102,6 +102,31 @@ def test_xunlei_thirty_day_share_sends_expiration_days():
     assert seen["body"]["params"] == {"withPassCodeInLink": "true"}
 
 
+def test_xunlei_create_share_accepts_multiple_file_ids():
+    seen: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json={"share_id": "Vmulti", "share_url": "https://pan.xunlei.com/s/Vmulti", "pass_code": "ab12"},
+        )
+
+    url, password = adapter_for("xunlei", client_for(handler)).create_share(
+        COOKIE,
+        None,
+        "",
+        "0",
+        path="/folder-1",
+        name="合并标题",
+        file_ids=["fid-a", "fid-b"],
+    )
+    assert url == "https://pan.xunlei.com/s/Vmulti?pwd=ab12#"
+    assert password == "ab12"
+    assert seen["body"]["file_ids"] == ["fid-a", "fid-b"]
+    assert seen["body"]["title"] == "合并标题"
+
+
 def test_xunlei_quick_share_puts_the_generated_code_in_the_link():
     seen: dict[str, object] = {}
 

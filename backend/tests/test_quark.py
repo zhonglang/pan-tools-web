@@ -296,6 +296,38 @@ def test_quark_create_share_returns_url_and_password():
     }
 
 
+def test_quark_create_share_accepts_multiple_fids():
+    seen: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/share/password"):
+            return httpx.Response(
+                200,
+                json={"status": 200, "data": {"share_url": "https://pan.quark.cn/s/x", "passcode": "ab12"}},
+            )
+        if path.endswith("/task"):
+            return httpx.Response(200, json={"status": 200, "data": {"status": 2, "share_id": "sid"}})
+        if path.endswith("/share"):
+            seen["body"] = json.loads(request.content)
+            return httpx.Response(200, json={"status": 200, "data": {"task_id": "t1"}})
+        raise AssertionError(path)
+
+    url, password = adapter_for("quark", client_for(handler)).create_share(
+        COOKIE,
+        None,
+        "ab12",
+        path="/a",
+        name="标题",
+        sleeper=lambda _seconds: None,
+        file_ids=["a", "b"],
+    )
+    assert url == "https://pan.quark.cn/s/x"
+    assert password == "ab12"
+    assert seen["body"]["fid_list"] == ["a", "b"]
+    assert seen["body"]["title"] == "标题"
+
+
 def test_quark_row_share_creates_a_public_link_without_a_password(client):
     response = client.post("/api/auth/register", json={"email": "quark-row@example.com", "password": "password-123"})
     assert response.status_code == 201

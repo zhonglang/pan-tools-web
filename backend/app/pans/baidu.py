@@ -509,12 +509,17 @@ class BaiduAdapter:
     def create_share(
         self,
         cookie: str,
-        fs_id: int,
+        fs_id: int | None,
         password: str,
         period: str = "0",
         path: str | None = None,
         name: str | None = None,
+        *,
+        file_ids: list[int] | None = None,
     ) -> str:
+        ids = list(file_ids) if file_ids is not None else ([fs_id] if fs_id is not None else [])
+        if not ids or any(item is None for item in ids):
+            raise TransferFailed()
         cookie, bdstoken = self._token_for(cookie)
         created = self._post(
             SHARE_SET_URL,
@@ -530,7 +535,7 @@ class BaiduAdapter:
                 "channel_list": "[]",
                 "period": period,
                 "pwd": password,
-                "fid_list": json.dumps([fs_id], separators=(",", ":")),
+                "fid_list": json.dumps(ids, separators=(",", ":")),
             },
             cookie,
         )

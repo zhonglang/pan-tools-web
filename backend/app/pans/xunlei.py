@@ -396,14 +396,15 @@ class XunleiAdapter:
         name: str | None = None,
         *,
         sleeper: Callable[[float], None] | None = None,
+        file_ids: list[str] | None = None,
     ) -> tuple[str, str]:
         credential = self._live(self._creds(cookie))
-        fid = _fid(path or "")
-        if not fid:
+        ids = list(file_ids) if file_ids is not None else [_fid(path or "")]
+        if not ids or any(not item for item in ids):
             raise TransferFailed()
         days = {"0": "-1", "1": "1", "7": "7", "30": "30"}.get(period, "-1")
         body: dict = {
-            "file_ids": [fid],
+            "file_ids": ids,
             "share_to": "copy",
             "title": name or "分享",
             "expiration_days": days,

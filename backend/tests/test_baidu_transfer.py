@@ -232,6 +232,27 @@ def test_rename_delete_and_share_use_file_manager():
     assert link == "https://pan.baidu.com/s/1AbCdEf?pwd=ab12"
 
 
+def test_baidu_create_share_accepts_multiple_fs_ids():
+    from urllib.parse import parse_qs
+
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "gettemplatevariable" in url:
+            return httpx.Response(200, json={"errno": 0, "result": {"bdstoken": "bd-token"}})
+        if "share/set" in url:
+            form = parse_qs(request.content.decode())
+            seen["fid_list"] = json.loads(form["fid_list"][0])
+            return httpx.Response(200, json={"errno": 0, "link": "https://pan.baidu.com/s/1multi"})
+        raise AssertionError(url)
+
+    adapter = BaiduAdapter(httpx.Client(transport=httpx.MockTransport(handler)))
+    link = adapter.create_share(COOKIE, 11, "ab12", file_ids=[11, 12, 13])
+    assert link.startswith("https://pan.baidu.com/s/1multi")
+    assert seen["fid_list"] == [11, 12, 13]
+
+
 def test_baidu_delete_many_sends_all_paths_once():
     from urllib.parse import parse_qs
 
