@@ -16,6 +16,7 @@ class ShareBatchIn(BaseModel):
     period: int = 0
     password: str | None = None
     visibility: Literal["public", "private"] = "private"
+    mode: Literal["separate", "combined"] = "separate"
     targets: list[ShareTargetIn]
 
 

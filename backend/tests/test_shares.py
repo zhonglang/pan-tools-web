@@ -8,9 +8,20 @@ from sqlalchemy import select
 
 from app.core.crypto import encrypt_cookie
 from app.models import DailyUsage, Job, PanAccount, ShareLink, User
-from app.services.shares import execute_share
+from app.services.shares import combined_share_title, execute_share
 from app.services.transfers import EXPIRED
 from tests.test_transfers import COOKIE, KEY, NOW
+
+
+def test_combined_share_title_uses_first_name_and_count():
+    assert (
+        combined_share_title([{"name": "013 沉溺游戏"}, {"name": "014"}, {"name": "015"}])
+        == "013 沉溺游戏等3个文件"
+    )
+
+
+def test_combined_share_title_single_item_keeps_name():
+    assert combined_share_title([{"name": "单独一项"}]) == "单独一项"
 
 TARGETS = [
     {"fs_id": 11, "path": "/说明.txt", "name": "说明.txt"},

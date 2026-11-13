@@ -23,6 +23,15 @@ from app.services.transfers import (
 _SHARE_ID = re.compile(r"/s/1([0-9A-Za-z_-]+)")
 
 
+def combined_share_title(targets: list[dict]) -> str:
+    if not targets:
+        return "分享"
+    first = str(targets[0].get("name") or "分享").strip() or "分享"
+    if len(targets) == 1:
+        return first
+    return f"{first}等{len(targets)}个文件"
+
+
 def load_target(raw: str) -> dict:
     data = json.loads(raw)
     if not isinstance(data, dict):
