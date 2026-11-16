@@ -17,10 +17,12 @@ const typeName: Record<string, string> = {
   transfer: "转存",
   share: "分享",
   sync: "同步",
+  tieba_sync: "贴吧同步",
 };
 
 function directoryText(job: JobSummary) {
   if (job.type === "sync" && job.directory === "daily-close") return "凌晨同步";
+  if (job.type === "tieba_sync") return job.directory_label || "贴吧作者";
   return job.directory_label || job.directory;
 }
 
@@ -28,6 +30,7 @@ function taskStatus(job: JobSummary) {
   if (job.status === "running") {
     if (job.type === "share") return "正在分享";
     if (job.type === "sync") return "正在同步";
+    if (job.type === "tieba_sync") return "正在同步贴吧";
     return "正在转存";
   }
   return statusName[job.status] ?? job.status;

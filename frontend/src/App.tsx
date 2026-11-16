@@ -14,6 +14,7 @@ import ProfilePage from "./pages/ProfilePage";
 import RegisterPage from "./pages/RegisterPage";
 import SettingsPage from "./pages/SettingsPage";
 import StatsPage from "./pages/StatsPage";
+import TiebaPage from "./pages/TiebaPage";
 import TransferPage from "./pages/TransferPage";
 
 export default function App() {
@@ -85,6 +86,18 @@ export default function App() {
           user ? (
             <AppShell user={user} onLogout={onLogout}>
               <LibraryPage />
+            </AppShell>
+          ) : (
+            <Navigate to="/login" />
+          )
+        }
+      />
+      <Route
+        path="/tieba"
+        element={
+          user ? (
+            <AppShell user={user} onLogout={onLogout}>
+              <TiebaPage />
             </AppShell>
           ) : (
             <Navigate to="/login" />

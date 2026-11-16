@@ -107,6 +107,25 @@ export type DownloadTask = {
   created_at: string;
 };
 
+export type TiebaAuthor = {
+  id: number;
+  tieba_uid: string;
+  name: string;
+  home_url: string;
+  avatar_url: string | null;
+  last_synced_at: string | null;
+};
+
+export type TiebaPost = {
+  id: number;
+  tid: string;
+  title: string;
+  url: string;
+  view_count: number;
+  yesterday_view_count: number | null;
+  delta: number | null;
+};
+
 export type UploadTask = {
   id: number;
   account_id: number;
@@ -434,4 +453,12 @@ export const api = {
     body: Pick<LibraryItem, "name" | "finished" | "latest_episode" | "xunlei_url" | "quark_url" | "baidu_url">,
   ) => request<LibraryItem>(`/api/library/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
   deleteLibrary: (id: number) => request<{ ok: boolean }>(`/api/library/${id}`, { method: "DELETE" }),
+  tiebaAuthors: () => request<TiebaAuthor[]>("/api/tieba/authors"),
+  addTiebaAuthor: (query: string) =>
+    request<TiebaAuthor>("/api/tieba/authors", { method: "POST", body: JSON.stringify({ query }) }),
+  deleteTiebaAuthor: (id: number) =>
+    request<{ ok: boolean }>(`/api/tieba/authors/${id}`, { method: "DELETE" }),
+  tiebaPosts: (authorId: number) => request<TiebaPost[]>(`/api/tieba/authors/${authorId}/posts`),
+  refreshTiebaAuthor: (authorId: number) =>
+    request<TiebaAuthor>(`/api/tieba/authors/${authorId}/refresh`, { method: "POST" }),
 };
