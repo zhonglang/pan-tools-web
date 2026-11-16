@@ -1,8 +1,12 @@
 """Baidu Tieba public author/post fetch (no login).
 
 Endpoints used:
-- Author: GET https://tieba.baidu.com/i/sys/user_json?un=...|id=...
-- Posts:  GET https://tieba.baidu.com/home/get/getthread?id={portrait}&pn={n}&ie=utf-8
+- Author panel: GET https://tieba.baidu.com/home/get/panel?id=UID|portrait&ie=utf-8
+                GET https://tieba.baidu.com/home/get/panel?un=USERNAME&ie=utf-8
+- Author json:  GET https://tieba.baidu.com/i/sys/user_json?uid=UID|un=USERNAME|id=portrait
+- Posts:        GET https://tieba.baidu.com/home/get/getthread?id={portrait}&pn={n}&ie=utf-8
+
+Note: numeric UID must use `uid=` on user_json (not `id=`), or panel `id=UID`.
 """
 
 from __future__ import annotations
@@ -19,6 +23,7 @@ DEFAULT_UA = (
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
 USER_JSON_URL = "https://tieba.baidu.com/i/sys/user_json"
+PANEL_URL = "https://tieba.baidu.com/home/get/panel"
 GET_THREAD_URL = "https://tieba.baidu.com/home/get/getthread"
 POST_SOFT_LIMIT = 500
 
@@ -100,6 +105,18 @@ def _home_url(*, portrait: str | None = None, un: str | None = None, uid: str | 
     return "https://tieba.baidu.com/"
 
 
+def _pick_name(*candidates: Any, fallback: str) -> str:
+    for value in candidates:
+        text = str(value or "").strip()
+        if text and not re.fullmatch(r"\d+\*+\d*", text):
+            return text
+    for value in candidates:
+        text = str(value or "").strip()
+        if text:
+            return text
+    return fallback
+
+
 def parse_author_payload(raw: str | bytes) -> TiebaAuthorInfo:
     data = _load_json(raw)
     if not isinstance(data, dict):
@@ -109,20 +126,53 @@ def parse_author_payload(raw: str | bytes) -> TiebaAuthorInfo:
     if uid is None or str(uid).strip() == "":
         raise TiebaError("无效的贴吧用户")
     portrait = creator.get("portrait") or data.get("portrait")
-    name = (
-        creator.get("name_show")
-        or creator.get("show_nickname")
-        or creator.get("name")
-        or data.get("raw_name")
-        or str(uid)
+    portrait_text = portrait if isinstance(portrait, str) else None
+    name = _pick_name(
+        creator.get("name_show"),
+        creator.get("show_nickname"),
+        creator.get("name"),
+        data.get("raw_name"),
+        fallback=str(uid),
     )
-    name = str(name).strip() or str(uid)
     return TiebaAuthorInfo(
         tieba_uid=str(uid),
         name=name,
-        home_url=_home_url(portrait=portrait if isinstance(portrait, str) else None),
-        avatar_url=_avatar_from_portrait(portrait if isinstance(portrait, str) else None),
-        portrait=portrait if isinstance(portrait, str) else None,
+        home_url=_home_url(portrait=portrait_text, uid=str(uid)),
+        avatar_url=_avatar_from_portrait(portrait_text),
+        portrait=portrait_text,
+    )
+
+
+def parse_panel_payload(
+    raw: str | bytes, *, tieba_uid: str | None = None
+) -> TiebaAuthorInfo:
+    data = _load_json(raw)
+    if not isinstance(data, dict):
+        raise TiebaError("无法解析贴吧作者")
+    if data.get("no") not in (0, "0", None):
+        raise TiebaError("无效的贴吧用户")
+    payload = data.get("data")
+    if not isinstance(payload, dict) or not payload:
+        raise TiebaError("无效的贴吧用户")
+    portrait = payload.get("portrait") or payload.get("portrait_h")
+    portrait_text = portrait if isinstance(portrait, str) else None
+    uid = str(tieba_uid or payload.get("id") or "").strip()
+    if not uid and not portrait_text:
+        raise TiebaError("无效的贴吧用户")
+    if not uid:
+        uid = portrait_text or ""
+    name = _pick_name(
+        payload.get("name_show"),
+        payload.get("show_nickname"),
+        payload.get("name"),
+        fallback=uid,
+    )
+    return TiebaAuthorInfo(
+        tieba_uid=uid,
+        name=name,
+        home_url=_home_url(portrait=portrait_text, uid=uid if uid.isdigit() else None),
+        avatar_url=_avatar_from_portrait(portrait_text),
+        portrait=portrait_text,
     )
 
 
@@ -203,25 +253,59 @@ def _get(client, url: str, params: dict[str, Any] | None = None) -> bytes:
     return content
 
 
+def _resolve_via_panel(client, params: dict[str, str], *, tieba_uid: str | None = None) -> TiebaAuthorInfo:
+    return parse_panel_payload(
+        _get(client, PANEL_URL, {**params, "ie": "utf-8"}),
+        tieba_uid=tieba_uid,
+    )
+
+
+def _resolve_via_user_json(client, params: dict[str, str]) -> TiebaAuthorInfo:
+    return parse_author_payload(_get(client, USER_JSON_URL, params))
+
+
 def resolve_author(client, query: str) -> TiebaAuthorInfo:
     parsed = resolve_author_query(query)
-    params: dict[str, str]
+    attempts: list[tuple[str, dict[str, str], str | None]] = []
     if parsed["kind"] == "uid":
-        # user_json accepts numeric id via id= in some deployments; also try un fallback
-        params = {"id": parsed["value"]}
-        try:
-            info = parse_author_payload(_get(client, USER_JSON_URL, params))
-            return info
-        except TiebaError:
-            params = {"un": parsed["value"]}
+        # Numeric UID: panel id= and user_json uid= (NOT id= — id= returns empty).
+        attempts = [
+            ("panel", {"id": parsed["value"]}, parsed["value"]),
+            ("user_json", {"uid": parsed["value"]}, parsed["value"]),
+        ]
     elif parsed["kind"] == "id":
-        params = {"id": parsed["value"]}
+        value = parsed["value"]
+        if re.fullmatch(r"\d+", value):
+            attempts = [
+                ("panel", {"id": value}, value),
+                ("user_json", {"uid": value}, value),
+            ]
+        else:
+            attempts = [
+                ("panel", {"id": value}, None),
+                ("user_json", {"id": value}, None),
+            ]
     else:
-        params = {"un": parsed["value"]}
-    try:
-        return parse_author_payload(_get(client, USER_JSON_URL, params))
-    except TiebaError as error:
-        raise TiebaError("无效的贴吧用户") from error
+        attempts = [
+            ("panel", {"un": parsed["value"]}, None),
+            ("user_json", {"un": parsed["value"]}, None),
+        ]
+
+    last_error: Exception | None = None
+    for kind, params, uid in attempts:
+        try:
+            if kind == "panel":
+                info = _resolve_via_panel(client, params, tieba_uid=uid)
+            else:
+                info = _resolve_via_user_json(client, params)
+                if uid and info.tieba_uid != uid:
+                    info.tieba_uid = uid
+            if info.portrait or info.tieba_uid:
+                return info
+        except TiebaError as error:
+            last_error = error
+            continue
+    raise TiebaError("无效的贴吧用户") from last_error
 
 
 def iter_posts(
