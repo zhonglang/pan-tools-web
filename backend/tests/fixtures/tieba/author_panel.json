@@ -1,0 +1,12 @@
+{
+  "tbs": "testtbs",
+  "raw_name": "测试作者",
+  "id": 12345678,
+  "creator": {
+    "id": 12345678,
+    "name": "测试作者",
+    "name_show": "测试作者",
+    "show_nickname": "测试作者",
+    "portrait": "tb.1.examplePortraitToken"
+  }
+}
