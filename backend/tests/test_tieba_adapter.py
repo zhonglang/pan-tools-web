@@ -45,6 +45,28 @@ def test_resolve_author_query_uid_and_url():
         resolve_author_query("https://tieba.baidu.com/home/main?id=portrait")["kind"]
         == "id"
     )
+    messy = (
+        "https://tieba.baidu.com/home/main?id=tb.1.1a5ca68e.Px20ZahCAM5KrNABgbzDVw"
+        "?t=1790259081&fr=pb"
+    )
+    parsed = resolve_author_query(messy)
+    assert parsed["kind"] == "id"
+    assert parsed["value"] == "tb.1.1a5ca68e.Px20ZahCAM5KrNABgbzDVw"
+
+
+def test_parse_panel_prefers_show_nickname_over_generic():
+    raw = """
+    {"no":0,"error":"成功","data":{
+      "name":"",
+      "name_show":"贴吧用户_QUJZ9U5",
+      "show_nickname":"小月月爱看漫剧",
+      "portrait":"tb.1.1a5ca68e.Px20ZahCAM5KrNABgbzDVw?t=1790259081"
+    }}
+    """
+    info = parse_panel_payload(raw, tieba_uid="1483192707")
+    assert info.name == "小月月爱看漫剧"
+    assert info.portrait == "tb.1.1a5ca68e.Px20ZahCAM5KrNABgbzDVw"
+    assert info.tieba_uid == "1483192707"
 
 
 def test_parse_author_payload_fixture():

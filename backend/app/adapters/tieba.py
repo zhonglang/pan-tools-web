@@ -25,6 +25,7 @@ DEFAULT_UA = (
 USER_JSON_URL = "https://tieba.baidu.com/i/sys/user_json"
 PANEL_URL = "https://tieba.baidu.com/home/get/panel"
 GET_THREAD_URL = "https://tieba.baidu.com/home/get/getthread"
+SEARCH_THREAD_URL = "https://tieba.baidu.com/mo/q/search/thread"
 POST_SOFT_LIMIT = 500
 
 
@@ -49,6 +50,17 @@ class TiebaPostInfo:
     view_count: int
 
 
+def normalize_portrait(value: str | None) -> str | None:
+    """Tieba home links often look like id=tb.1.xxx?t=123 — strip the timestamp suffix."""
+    if value is None:
+        return None
+    text = unquote(str(value)).strip()
+    if not text:
+        return None
+    text = text.split("?", 1)[0].split("&", 1)[0].strip()
+    return text or None
+
+
 def resolve_author_query(query: str) -> dict[str, str]:
     text = (query or "").strip()
     if not text:
@@ -59,9 +71,13 @@ def resolve_author_query(query: str) -> dict[str, str]:
         parsed = urlparse(text)
         params = parse_qs(parsed.query)
         if "un" in params and params["un"]:
-            return {"kind": "un", "value": unquote(params["un"][0])}
+            return {"kind": "un", "value": unquote(params["un"][0]).strip()}
         if "id" in params and params["id"]:
-            return {"kind": "id", "value": unquote(params["id"][0])}
+            raw = unquote(params["id"][0])
+            cleaned = normalize_portrait(raw) or raw
+            if re.fullmatch(r"\d+", cleaned):
+                return {"kind": "uid", "value": cleaned}
+            return {"kind": "id", "value": cleaned}
         raise TiebaError("无法从链接解析贴吧作者")
     return {"kind": "un", "value": text}
 
@@ -109,11 +125,22 @@ def _is_masked_phone_name(text: str) -> bool:
     return bool(re.fullmatch(r"\d+\*+\d+", text))
 
 
+def _is_generic_tieba_name(text: str) -> bool:
+    return text.startswith("贴吧用户_") or _is_masked_phone_name(text)
+
+
 def _pick_name(*candidates: Any, fallback: str) -> str:
+    weak: list[str] = []
     for value in candidates:
         text = str(value or "").strip()
-        if text and not _is_masked_phone_name(text):
-            return text
+        if not text:
+            continue
+        if _is_generic_tieba_name(text):
+            weak.append(text)
+            continue
+        return text
+    if weak:
+        return weak[0]
     return fallback
 
 
@@ -125,11 +152,11 @@ def parse_author_payload(raw: str | bytes) -> TiebaAuthorInfo:
     uid = creator.get("id") or data.get("id")
     if uid is None or str(uid).strip() == "":
         raise TiebaError("无效的贴吧用户")
-    portrait = creator.get("portrait") or data.get("portrait")
-    portrait_text = portrait if isinstance(portrait, str) else None
+    raw_portrait = creator.get("portrait") or data.get("portrait")
+    portrait_text = normalize_portrait(raw_portrait if isinstance(raw_portrait, str) else None)
     name = _pick_name(
-        creator.get("name_show"),
         creator.get("show_nickname"),
+        creator.get("name_show"),
         creator.get("name"),
         data.get("raw_name"),
         fallback=str(uid),
@@ -154,16 +181,16 @@ def parse_panel_payload(
     payload = data.get("data")
     if not isinstance(payload, dict) or not payload:
         raise TiebaError("无效的贴吧用户")
-    portrait = payload.get("portrait") or payload.get("portrait_h")
-    portrait_text = portrait if isinstance(portrait, str) else None
+    raw_portrait = payload.get("portrait") or payload.get("portrait_h")
+    portrait_text = normalize_portrait(raw_portrait if isinstance(raw_portrait, str) else None)
     uid = str(tieba_uid or payload.get("id") or "").strip()
     if not uid and not portrait_text:
         raise TiebaError("无效的贴吧用户")
     if not uid:
         uid = portrait_text or ""
     name = _pick_name(
-        payload.get("name_show"),
         payload.get("show_nickname"),
+        payload.get("name_show"),
         payload.get("name"),
         fallback=uid,
     )
@@ -209,7 +236,13 @@ def parse_posts_payload(raw: str | bytes) -> list[TiebaPostInfo]:
             continue
         tid_text = str(tid).strip()
         title = str(row.get("title") or "").strip() or tid_text
-        view_count = _as_int(row.get("view_num") or row.get("view_count") or row.get("pv"))
+        view_count = _as_int(
+            row.get("view_num")
+            or row.get("view_count")
+            or row.get("pv")
+            or row.get("pv_num")
+            or row.get("freq_num")
+        )
         posts.append(
             TiebaPostInfo(
                 tid=tid_text,
@@ -219,6 +252,75 @@ def parse_posts_payload(raw: str | bytes) -> list[TiebaPostInfo]:
             )
         )
     return posts
+
+
+def _mobile_headers() -> dict[str, str]:
+    return {
+        "User-Agent": (
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) "
+            "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 "
+            "Mobile/15E148 Safari/604.1"
+        ),
+        "Referer": "https://tieba.baidu.com/",
+        "Accept": "application/json, text/javascript, */*; q=0.01",
+    }
+
+
+def lookup_uid_from_thread(client, tid: str, *, portrait: str | None = None) -> str | None:
+    response = client.get(
+        SEARCH_THREAD_URL, params={"word": tid, "pn": 1}, headers=_mobile_headers()
+    )
+    status = getattr(response, "status_code", None)
+    if status is not None and int(status) >= 400:
+        return None
+    content = getattr(response, "content", None)
+    if content is None:
+        text = getattr(response, "text", "") or ""
+        content = text.encode("utf-8")
+    try:
+        data = _load_json(content)
+    except TiebaError:
+        return None
+    rows = ((data.get("data") or {}) if isinstance(data, dict) else {}).get("post_list")
+    if not isinstance(rows, list):
+        return None
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if str(row.get("tid") or "") != str(tid):
+            continue
+        user = row.get("user") if isinstance(row.get("user"), dict) else {}
+        uid = user.get("user_id") or user.get("id")
+        if uid is None:
+            continue
+        user_portrait = normalize_portrait(
+            str(user.get("portrait") or "").rsplit("/", 1)[-1] or None
+        )
+        if portrait and user_portrait and user_portrait != portrait:
+            continue
+        return str(uid)
+    return None
+
+
+def enrich_author_uid(client, info: TiebaAuthorInfo) -> TiebaAuthorInfo:
+    if info.tieba_uid.isdigit() or not info.portrait:
+        return info
+    try:
+        raw = _get(
+            client,
+            GET_THREAD_URL,
+            {"id": info.portrait, "pn": 1, "ie": "utf-8"},
+        )
+        posts = parse_posts_payload(raw)
+    except TiebaError:
+        return info
+    if not posts:
+        return info
+    uid = lookup_uid_from_thread(client, posts[0].tid, portrait=info.portrait)
+    if uid:
+        info.tieba_uid = uid
+        info.home_url = _home_url(portrait=info.portrait, uid=uid)
+    return info
 
 
 def parse_posts_has_more(raw: str | bytes) -> bool:
@@ -318,7 +420,10 @@ def resolve_author(client, query: str) -> TiebaAuthorInfo:
             if info.portrait or info.tieba_uid:
                 if not info.portrait and parsed["kind"] == "id":
                     info.portrait = parsed["value"]
-                return _enrich_name_from_portrait(client, info) if info.portrait else info
+                info.portrait = normalize_portrait(info.portrait)
+                if info.portrait:
+                    info = _enrich_name_from_portrait(client, info)
+                return enrich_author_uid(client, info)
         except TiebaError as error:
             last_error = error
             continue
