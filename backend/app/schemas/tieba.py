@@ -19,6 +19,9 @@ class TiebaPostOut(BaseModel):
     tid: str
     title: str
     url: str
+    forum_name: str = ""
+    reply_count: int = 0
+    published_at: str | None = None
     view_count: int
     yesterday_view_count: int | None
     delta: int | None

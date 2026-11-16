@@ -42,7 +42,12 @@ class TiebaPost(Base):
     tid: Mapped[str] = mapped_column(String(32))
     title: Mapped[str] = mapped_column(String(512), default="")
     url: Mapped[str] = mapped_column(String(1024), default="")
+    forum_name: Mapped[str] = mapped_column(String(256), default="")
+    reply_count: Mapped[int] = mapped_column(Integer, default=0)
     view_count: Mapped[int] = mapped_column(Integer, default=0)
+    published_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     last_seen_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )

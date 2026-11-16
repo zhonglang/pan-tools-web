@@ -41,7 +41,7 @@ export default function AppShell({
 }) {
   const path = useLocation().pathname;
   const bleed = path === "/transfer";
-  const wide = path === "/stats";
+  const wide = path === "/stats" || path === "/tieba";
   const initial = user.email.slice(0, 1).toUpperCase();
   const [collapsed, setCollapsed] = useState(loadCollapsed);
 

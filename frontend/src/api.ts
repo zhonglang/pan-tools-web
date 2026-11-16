@@ -121,6 +121,9 @@ export type TiebaPost = {
   tid: string;
   title: string;
   url: string;
+  forum_name: string;
+  reply_count: number;
+  published_at: string | null;
   view_count: number;
   yesterday_view_count: number | null;
   delta: number | null;

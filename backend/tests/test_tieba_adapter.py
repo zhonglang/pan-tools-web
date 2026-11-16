@@ -119,6 +119,8 @@ def test_parse_posts_payload_fixture():
     assert posts[0].title == "示例作品一"
     assert posts[0].view_count == 1520
     assert posts[0].url == "https://tieba.baidu.com/p/111222333"
+    assert posts[0].forum_name == "电影"
+    assert posts[0].published_at is not None
     assert posts[1].view_count == 88
 
 
@@ -128,6 +130,20 @@ def test_parse_userpost_payload_uses_freq_num_as_views():
     assert len(posts) == 2
     assert posts[0].tid == "11199862788"
     assert posts[0].view_count == 62
+    assert posts[0].reply_count == 1
     assert posts[1].tid == "11199618950"
     assert posts[1].view_count == 1187
     assert posts[1].title == "《回乡》"
+
+
+def test_parse_posts_skips_title_less_numeric_rows():
+    raw = """
+    {"no":0,"data":{"thread_list":[
+      {"thread_id":"11121396308","title":"","create_time":1,"forum_name":"x"},
+      {"thread_id":"11121396309","title":"11121396309","create_time":1,"forum_name":"x"},
+      {"thread_id":"111","title":"正常标题","create_time":1,"forum_name":"ai漫剧","view_num":9}
+    ],"has_more":0}}
+    """
+    posts = parse_posts_payload(raw)
+    assert [post.tid for post in posts] == ["111"]
+    assert posts[0].forum_name == "ai漫剧"

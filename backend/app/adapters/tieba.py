@@ -17,6 +17,7 @@ import json
 import re
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -53,6 +54,9 @@ class TiebaPostInfo:
     title: str
     url: str
     view_count: int
+    forum_name: str = ""
+    reply_count: int = 0
+    published_at: datetime | None = None
 
 
 def normalize_portrait(value: str | None) -> str | None:
@@ -224,6 +228,21 @@ def _as_int(value: Any) -> int:
         return 0
 
 
+def _parse_published_at(value: Any) -> datetime | None:
+    if value is None or value == "":
+        return None
+    try:
+        ts = int(float(str(value).strip()))
+    except ValueError:
+        return None
+    if ts <= 0:
+        return None
+    # Tieba sometimes returns ms; normalize to seconds.
+    if ts > 10_000_000_000:
+        ts //= 1000
+    return datetime.fromtimestamp(ts, tz=timezone.utc)
+
+
 def parse_posts_payload(raw: str | bytes) -> list[TiebaPostInfo]:
     data = _load_json(raw)
     if not isinstance(data, dict):
@@ -240,7 +259,10 @@ def parse_posts_payload(raw: str | bytes) -> list[TiebaPostInfo]:
         if tid is None or str(tid).strip() == "":
             continue
         tid_text = str(tid).strip()
-        title = str(row.get("title") or "").strip() or tid_text
+        title = str(row.get("title") or "").strip()
+        if not title or title == tid_text:
+            # Author thread list should have real titles; skip junk rows.
+            continue
         view_count = _as_int(
             row.get("view_num")
             or row.get("view_count")
@@ -254,6 +276,9 @@ def parse_posts_payload(raw: str | bytes) -> list[TiebaPostInfo]:
                 title=title,
                 url=f"https://tieba.baidu.com/p/{tid_text}",
                 view_count=view_count,
+                forum_name=str(row.get("forum_name") or "").strip(),
+                reply_count=_as_int(row.get("reply_num")),
+                published_at=_parse_published_at(row.get("create_time")),
             )
         )
     return posts
@@ -387,7 +412,11 @@ def _post_form(client, url: str, data: dict[str, str], *, user_agent: str) -> by
 
 
 def parse_userpost_payload(raw: str | bytes) -> list[TiebaPostInfo]:
-    """Parse client userpost list; freq_num is the public view count."""
+    """Parse client userpost list; freq_num is the public view count.
+
+    This feed includes replies to other users' threads. Callers must only use it
+    to enrich metrics for tids already known to belong to the monitored author.
+    """
     data = _load_json(raw)
     if not isinstance(data, dict):
         return []
@@ -409,13 +438,16 @@ def parse_userpost_payload(raw: str | bytes) -> list[TiebaPostInfo]:
         title = str(row.get("title") or "").strip()
         if not title:
             abstract = str(row.get("abstract") or "").strip()
-            title = abstract[:80] if abstract else tid_text
+            title = abstract[:80] if abstract else ""
         posts.append(
             TiebaPostInfo(
                 tid=tid_text,
                 title=title,
                 url=f"https://tieba.baidu.com/p/{tid_text}",
                 view_count=_as_int(row.get("freq_num") or row.get("view_num")),
+                forum_name=str(row.get("forum_name") or "").strip(),
+                reply_count=_as_int(row.get("reply_num")),
+                published_at=_parse_published_at(row.get("create_time")),
             )
         )
     return posts
@@ -617,33 +649,29 @@ def iter_posts(
         )
     except TiebaError:
         client_posts = []
-    views = {post.tid: post.view_count for post in client_posts}
-    client_titles = {
-        post.tid: post.title
-        for post in client_posts
-        if post.title and post.title != post.tid
-    }
-
+    # userpost mixes replies to other authors — only enrich matching author threads.
+    by_tid = {post.tid: post for post in client_posts}
     merged: list[TiebaPostInfo] = []
-    seen: set[str] = set()
     for post in web_posts:
-        title = post.title or client_titles.get(post.tid) or post.tid
+        extra = by_tid.get(post.tid)
+        title = post.title or (extra.title if extra and extra.title else "") or post.tid
         merged.append(
             TiebaPostInfo(
                 tid=post.tid,
                 title=title,
                 url=post.url,
-                view_count=views.get(post.tid, post.view_count),
+                view_count=(
+                    extra.view_count if extra is not None else post.view_count
+                ),
+                forum_name=post.forum_name or (extra.forum_name if extra else ""),
+                reply_count=(
+                    extra.reply_count
+                    if extra is not None and extra.reply_count
+                    else post.reply_count
+                ),
+                published_at=post.published_at or (extra.published_at if extra else None),
             )
         )
-        seen.add(post.tid)
-    for post in client_posts:
-        if post.tid in seen:
-            continue
-        merged.append(post)
-        seen.add(post.tid)
-        if len(merged) >= limit:
-            break
     if not merged:
         raise TiebaError("无法获取作者作品列表")
     return merged[:limit]

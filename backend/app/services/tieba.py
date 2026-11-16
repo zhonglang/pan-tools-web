@@ -142,7 +142,9 @@ def upsert_posts_from_fetch(
             select(TiebaPost).where(TiebaPost.author_id == author.id)
         ).all()
     }
+    seen_tids: set[str] = set()
     for info in posts:
+        seen_tids.add(info.tid)
         row = existing.get(info.tid)
         if row is None:
             row = TiebaPost(
@@ -150,7 +152,10 @@ def upsert_posts_from_fetch(
                 tid=info.tid,
                 title=info.title,
                 url=info.url,
+                forum_name=info.forum_name or "",
+                reply_count=info.reply_count,
                 view_count=info.view_count,
+                published_at=info.published_at,
                 last_seen_at=moment,
                 created_at=moment,
                 updated_at=moment,
@@ -160,9 +165,25 @@ def upsert_posts_from_fetch(
         else:
             row.title = info.title or row.title
             row.url = info.url or row.url
+            if info.forum_name:
+                row.forum_name = info.forum_name
+            row.reply_count = info.reply_count
             row.view_count = info.view_count
+            if info.published_at is not None:
+                row.published_at = info.published_at
             row.last_seen_at = moment
             row.updated_at = moment
+    # Drop posts no longer returned for this author (e.g. wrongly imported replies).
+    stale = [row for tid, row in existing.items() if tid not in seen_tids]
+    if stale:
+        stale_ids = [row.id for row in stale]
+        days = session.scalars(
+            select(TiebaPostViewDay).where(TiebaPostViewDay.post_id.in_(stale_ids))
+        ).all()
+        for day in days:
+            session.delete(day)
+        for row in stale:
+            session.delete(row)
     author.last_synced_at = moment
     author.updated_at = moment
     session.flush()
@@ -235,6 +256,11 @@ def list_posts_with_delta(
                 "tid": post.tid,
                 "title": post.title,
                 "url": post.url,
+                "forum_name": post.forum_name or "",
+                "reply_count": post.reply_count or 0,
+                "published_at": (
+                    post.published_at.isoformat() if post.published_at else None
+                ),
                 "view_count": post.view_count,
                 "yesterday_view_count": yesterday_view,
                 "delta": delta,

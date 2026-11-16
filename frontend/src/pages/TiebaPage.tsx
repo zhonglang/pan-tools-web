@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { api, type TiebaAuthor, type TiebaPost } from "../api";
 import PageHeader from "../components/PageHeader";
 import TableLoading from "../components/TableLoading";
+import TablePager, { PAGE_SIZE, pageOf } from "../components/TablePager";
 
 function formatCount(value: number | null | undefined) {
   if (value == null) return "—";
@@ -14,6 +15,20 @@ function formatDelta(value: number | null | undefined) {
   return value.toLocaleString("zh-CN");
 }
 
+function formatTime(value: string | null | undefined) {
+  if (!value) return "—";
+  const normalized = /(?:Z|[+-]\d{2}:\d{2})$/.test(value) ? value : `${value}Z`;
+  return new Intl.DateTimeFormat("zh-CN", {
+    timeZone: "Asia/Shanghai",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).format(new Date(normalized));
+}
+
 export default function TiebaPage() {
   const [authors, setAuthors] = useState<TiebaAuthor[]>([]);
   const [selectedId, setSelectedId] = useState<number | null>(null);
@@ -23,8 +38,11 @@ export default function TiebaPage() {
   const [loaded, setLoaded] = useState(false);
   const [postsLoaded, setPostsLoaded] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(PAGE_SIZE);
 
   const selected = authors.find((row) => row.id === selectedId) ?? null;
+  const paged = useMemo(() => pageOf(posts, page, pageSize), [posts, page, pageSize]);
 
   async function loadAuthors(preferredId?: number | null) {
     const rows = await api.tiebaAuthors();
@@ -41,11 +59,13 @@ export default function TiebaPage() {
     if (authorId == null) {
       setPosts([]);
       setPostsLoaded(true);
+      setPage(1);
       return;
     }
     setPostsLoaded(false);
     const rows = await api.tiebaPosts(authorId);
     setPosts(rows);
+    setPage(1);
     setPostsLoaded(true);
   }
 
@@ -129,7 +149,7 @@ export default function TiebaPage() {
     <div className="space-y-5">
       <PageHeader title="贴吧监控" description="监控贴吧作者作品浏览量，凌晨自动落昨日数据" />
       {error ? <p className="rounded-xl bg-[#fef3f2] px-3 py-2 text-sm text-[#b42318]">{error}</p> : null}
-      <div className="grid gap-4 lg:grid-cols-[260px_minmax(0,1fr)]">
+      <div className="grid gap-4 xl:grid-cols-[240px_minmax(0,1fr)]">
         <aside className="rounded-2xl border border-line bg-white">
           <div className="border-b border-line px-3 py-3">
             <p className="text-sm font-semibold text-ink">监控作者</p>
@@ -194,7 +214,7 @@ export default function TiebaPage() {
           </div>
         </aside>
 
-        <section className="rounded-2xl border border-line bg-white">
+        <section className="min-w-0 rounded-2xl border border-line bg-white">
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-4 py-3">
             <div>
               <p className="text-sm font-semibold text-ink">
@@ -202,6 +222,7 @@ export default function TiebaPage() {
               </p>
               <p className="text-xs text-ink/45">
                 {selected?.last_synced_at ? `最近刷新：${selected.last_synced_at}` : "尚未刷新"}
+                {postsLoaded ? ` · 共 ${posts.length} 条` : ""}
               </p>
             </div>
             <div className="flex gap-2">
@@ -224,33 +245,36 @@ export default function TiebaPage() {
             </div>
           </div>
           <div className="overflow-x-auto">
-            <table className="min-w-full text-left text-sm">
+            <table className="w-full min-w-[960px] text-left text-sm">
               <thead className="bg-canvas text-ink/50">
                 <tr>
                   <th className="px-4 py-3 font-semibold">标题</th>
-                  <th className="px-4 py-3 font-semibold">浏览量</th>
-                  <th className="px-4 py-3 font-semibold">日增</th>
+                  <th className="whitespace-nowrap px-4 py-3 font-semibold">所在贴吧</th>
+                  <th className="whitespace-nowrap px-4 py-3 font-semibold">浏览量</th>
+                  <th className="whitespace-nowrap px-4 py-3 font-semibold">日增</th>
+                  <th className="whitespace-nowrap px-4 py-3 font-semibold">回复</th>
+                  <th className="whitespace-nowrap px-4 py-3 font-semibold">发布时间</th>
                 </tr>
               </thead>
               <tbody>
                 {!selected ? (
                   <tr>
-                    <td colSpan={3} className="px-4 py-10 text-center text-ink/45">
+                    <td colSpan={6} className="px-4 py-10 text-center text-ink/45">
                       选择左侧作者查看作品
                     </td>
                   </tr>
                 ) : !postsLoaded ? (
-                  <TableLoading colSpan={3} />
+                  <TableLoading colSpan={6} />
                 ) : posts.length === 0 ? (
                   <tr>
-                    <td colSpan={3} className="px-4 py-10 text-center text-ink/45">
+                    <td colSpan={6} className="px-4 py-10 text-center text-ink/45">
                       暂无作品，点击「刷新作品」抓取
                     </td>
                   </tr>
                 ) : (
-                  posts.map((post) => (
+                  paged.rows.map((post) => (
                     <tr key={post.id} className="border-t border-line">
-                      <td className="px-4 py-3">
+                      <td className="max-w-[420px] px-4 py-3">
                         <a
                           href={post.url}
                           target="_blank"
@@ -260,14 +284,31 @@ export default function TiebaPage() {
                           {post.title || post.tid}
                         </a>
                       </td>
-                      <td className="px-4 py-3 tabular-nums">{formatCount(post.view_count)}</td>
-                      <td className="px-4 py-3 tabular-nums">{formatDelta(post.delta)}</td>
+                      <td className="whitespace-nowrap px-4 py-3 text-ink/80">{post.forum_name || "—"}</td>
+                      <td className="whitespace-nowrap px-4 py-3 tabular-nums">{formatCount(post.view_count)}</td>
+                      <td className="whitespace-nowrap px-4 py-3 tabular-nums">{formatDelta(post.delta)}</td>
+                      <td className="whitespace-nowrap px-4 py-3 tabular-nums">{formatCount(post.reply_count)}</td>
+                      <td className="whitespace-nowrap px-4 py-3 text-ink/70">{formatTime(post.published_at)}</td>
                     </tr>
                   ))
                 )}
               </tbody>
             </table>
           </div>
+          {selected && postsLoaded && posts.length > 0 ? (
+            <div className="border-t border-line px-4 py-3">
+              <TablePager
+                page={paged.page}
+                total={paged.total}
+                pageSize={pageSize}
+                onPage={setPage}
+                onPageSize={(size) => {
+                  setPageSize(size);
+                  setPage(1);
+                }}
+              />
+            </div>
+          ) : null}
         </section>
       </div>
     </div>
