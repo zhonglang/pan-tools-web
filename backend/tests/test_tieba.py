@@ -223,6 +223,64 @@ def test_tieba_api_isolation_and_refresh(client, monkeypatch):
     assert client.get(f"/api/tieba/authors/{author_id}/posts").status_code == 404
 
 
+def test_tieba_flow_refresh_then_daily_delta(client, monkeypatch):
+    views = {"value": 100}
+
+    monkeypatch.setattr(
+        "app.services.tieba.resolve_author",
+        lambda client_obj, query: TiebaAuthorInfo(
+            tieba_uid="7007",
+            name="流程作者",
+            home_url="https://tieba.baidu.com/home/main?id=p7007",
+            portrait="p7007",
+        ),
+    )
+
+    def fake_posts(client_obj, author, limit=500, sleeper=None):
+        return [
+            TiebaPostInfo(
+                tid="70",
+                title="流程帖",
+                url="https://tieba.baidu.com/p/70",
+                view_count=views["value"],
+            )
+        ]
+
+    monkeypatch.setattr("app.services.tieba.iter_posts", fake_posts)
+    register(client, "flow@example.com")
+    author_id = client.post("/api/tieba/authors", json={"query": "7007"}).json()["id"]
+    assert client.post(f"/api/tieba/authors/{author_id}/refresh").status_code == 200
+    posts = client.get(f"/api/tieba/authors/{author_id}/posts").json()
+    assert posts[0]["view_count"] == 100
+    assert posts[0]["delta"] is None
+
+    now = datetime(2026, 11, 16, 0, 1, tzinfo=SHANGHAI).astimezone(timezone.utc)
+    with client.app.state.session_factory() as session:
+        user_id = _user_id(session, "flow@example.com")
+        job = Job(
+            user_id=user_id,
+            account_id=None,
+            type="tieba_sync",
+            status="pending",
+            directory=author_directory(author_id),
+            directory_label="流程作者",
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(job)
+        session.commit()
+        execute_tieba_sync(session, client=None, job=job, sleeper=lambda _: None, now=now)
+        session.commit()
+        assert job.status == "succeeded"
+
+    views["value"] = 130
+    assert client.post(f"/api/tieba/authors/{author_id}/refresh").status_code == 200
+    posts = client.get(f"/api/tieba/authors/{author_id}/posts").json()
+    assert posts[0]["view_count"] == 130
+    assert posts[0]["yesterday_view_count"] == 100
+    assert posts[0]["delta"] == 30
+
+
 def test_execute_tieba_sync_writes_yesterday_view_day(client, monkeypatch):
     register(client, "daily@example.com")
     monkeypatch.setattr(
