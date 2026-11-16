@@ -1,15 +1,21 @@
 from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
 
 from app.adapters.tieba import TiebaAuthorInfo, TiebaPostInfo
-from app.models import TiebaAuthor, TiebaPost, TiebaPostViewDay, User
+from app.models import Job, TiebaAuthor, TiebaPost, TiebaPostViewDay, User
 from app.services.tieba import (
     add_author,
+    author_directory,
+    enqueue_tieba_daily,
+    execute_tieba_sync,
     list_authors,
     list_posts_with_delta,
     refresh_author_posts,
 )
+
+SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 
 def register(client, email="tieba@example.com"):
@@ -148,3 +154,77 @@ def test_list_posts_delta_uses_yesterday_row(client):
         assert rows[0]["view_count"] == 20
         assert rows[0]["yesterday_view_count"] == 15
         assert rows[0]["delta"] == 5
+
+
+def test_enqueue_tieba_daily_only_in_window(client):
+    register(client, "enqueue@example.com")
+    with client.app.state.session_factory() as session:
+        user_id = _user_id(session, "enqueue@example.com")
+        session.add(
+            TiebaAuthor(
+                user_id=user_id,
+                tieba_uid="4004",
+                name="入队作者",
+                home_url="https://tieba.baidu.com/home/main?id=p4004",
+            )
+        )
+        session.commit()
+        outside = datetime(2026, 11, 16, 1, 0, tzinfo=SHANGHAI).astimezone(timezone.utc)
+        enqueue_tieba_daily(session, outside)
+        session.commit()
+        assert session.scalars(select(Job).where(Job.type == "tieba_sync")).all() == []
+
+        inside = datetime(2026, 11, 16, 0, 1, tzinfo=SHANGHAI).astimezone(timezone.utc)
+        enqueue_tieba_daily(session, inside)
+        enqueue_tieba_daily(session, inside)
+        session.commit()
+        jobs = session.scalars(select(Job).where(Job.type == "tieba_sync")).all()
+        assert len(jobs) == 1
+        assert jobs[0].account_id is None
+        assert jobs[0].directory.startswith("tieba-author:")
+
+
+def test_execute_tieba_sync_writes_yesterday_view_day(client, monkeypatch):
+    register(client, "daily@example.com")
+    monkeypatch.setattr(
+        "app.services.tieba.iter_posts",
+        lambda client_obj, author, limit=500, sleeper=None: [
+            TiebaPostInfo(
+                tid="55",
+                title="日结帖",
+                url="https://tieba.baidu.com/p/55",
+                view_count=100,
+            )
+        ],
+    )
+    now = datetime(2026, 11, 16, 0, 1, tzinfo=SHANGHAI).astimezone(timezone.utc)
+    with client.app.state.session_factory() as session:
+        user_id = _user_id(session, "daily@example.com")
+        author = TiebaAuthor(
+            user_id=user_id,
+            tieba_uid="5005",
+            name="日结作者",
+            home_url="https://tieba.baidu.com/home/main?id=p5005",
+        )
+        session.add(author)
+        session.flush()
+        job = Job(
+            user_id=user_id,
+            account_id=None,
+            type="tieba_sync",
+            status="pending",
+            directory=author_directory(author.id),
+            directory_label=author.name,
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(job)
+        session.commit()
+        execute_tieba_sync(session, client=None, job=job, sleeper=lambda _: None, now=now)
+        session.commit()
+        assert job.status == "succeeded"
+        post = session.scalars(select(TiebaPost)).one()
+        assert post.view_count == 100
+        day = session.scalars(select(TiebaPostViewDay)).one()
+        assert day.stat_date == date(2026, 11, 15)
+        assert day.view_count == 100

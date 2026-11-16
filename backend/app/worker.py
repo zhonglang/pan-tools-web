@@ -10,7 +10,10 @@ from app.core.deps import now_utc
 from app.models import Job
 from app.services.shares import execute_share
 from app.services.stats import enqueue_daily_syncs, execute_sync
+from app.services.tieba import enqueue_tieba_daily, execute_tieba_sync
 from app.services.transfers import execute_job, reclaim_stale
+
+JOB_TYPES = ("transfer", "share", "sync", "tieba_sync")
 
 
 def run_once(session_factory, client: httpx.Client) -> bool:
@@ -18,17 +21,16 @@ def run_once(session_factory, client: httpx.Client) -> bool:
     with session_factory() as session:
         reclaim_stale(session, now)
         enqueue_daily_syncs(session, now)
+        enqueue_tieba_daily(session, now)
         job = session.scalar(
             select(Job)
-            .where(Job.type.in_(("transfer", "share", "sync")), Job.status == "running")
+            .where(Job.type.in_(JOB_TYPES), Job.status == "running")
             .order_by(Job.id)
         )
         if job is None:
             job = session.scalar(
                 select(Job)
-                .where(
-                    Job.type.in_(("transfer", "share", "sync")), Job.status == "pending"
-                )
+                .where(Job.type.in_(JOB_TYPES), Job.status == "pending")
                 .order_by(Job.id)
             )
         if job is None:
@@ -38,6 +40,8 @@ def run_once(session_factory, client: httpx.Client) -> bool:
             execute_share(session, client, job, sleeper=time.sleep, now=now)
         elif job.type == "sync":
             execute_sync(session, client, job, sleeper=time.sleep, now=now)
+        elif job.type == "tieba_sync":
+            execute_tieba_sync(session, client, job, sleeper=time.sleep, now=now)
         else:
             execute_job(session, client, job, sleeper=time.sleep, now=now)
         session.commit()
