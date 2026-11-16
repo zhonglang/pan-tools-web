@@ -64,32 +64,28 @@ def test_parse_panel_payload_by_uid_fixture():
     assert info.portrait == "tb.1.abf2dd85.7FCCY2d4FqzqswEsGroDYA"
 
 
-def test_resolve_author_numeric_uid_uses_panel_or_uid_param():
-    panel = (FIXTURES / "author_panel_by_uid.json").read_bytes()
-    client = FakeClient(
-        {
-            (PANEL_URL, (("id", "3170524775"),)): panel,
-        }
-    )
-    info = resolve_author(client, "3170524775")
-    assert info.tieba_uid == "3170524775"
-    assert info.name == "胶西镇湱小姐"
-    assert any(call[0] == PANEL_URL and call[1].get("id") == "3170524775" for call in client.calls)
-    assert not any(call[0] == USER_JSON_URL and call[1].get("id") == "3170524775" for call in client.calls)
-
-
-def test_resolve_author_numeric_uid_falls_back_to_user_json_uid():
+def test_resolve_author_numeric_uid_uses_user_json_uid_not_panel_digits():
     user_json = (FIXTURES / "author_user_json_by_uid.json").read_bytes()
+    # Wrong user payload — must never be used for bare numeric panel id=
+    wrong_panel = (FIXTURES / "author_panel_by_uid.json").read_bytes()
     client = FakeClient(
         {
-            (PANEL_URL, (("id", "3170524775"),)): b'{"no":1130025,"error":"fail","data":[]}',
             (USER_JSON_URL, (("uid", "3170524775"),)): user_json,
+            (PANEL_URL, (("id", "3170524775"),)): wrong_panel,
+            (
+                PANEL_URL,
+                (("id", "tb.1.acbe5fe8.e_osuCIJTX4MR5RrG_fmmA"),),
+            ): b'{"no":1130025,"error":"fail","data":[]}',
         }
     )
     info = resolve_author(client, "3170524775")
     assert info.tieba_uid == "3170524775"
-    assert info.portrait
+    assert info.portrait == "tb.1.acbe5fe8.e_osuCIJTX4MR5RrG_fmmA"
+    assert info.name != "胶西镇湱小姐"
     assert any(call[0] == USER_JSON_URL and call[1].get("uid") == "3170524775" for call in client.calls)
+    assert not any(
+        call[0] == PANEL_URL and call[1].get("id") == "3170524775" for call in client.calls
+    )
 
 
 def test_parse_posts_payload_fixture():

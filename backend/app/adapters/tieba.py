@@ -105,14 +105,14 @@ def _home_url(*, portrait: str | None = None, un: str | None = None, uid: str | 
     return "https://tieba.baidu.com/"
 
 
+def _is_masked_phone_name(text: str) -> bool:
+    return bool(re.fullmatch(r"\d+\*+\d+", text))
+
+
 def _pick_name(*candidates: Any, fallback: str) -> str:
     for value in candidates:
         text = str(value or "").strip()
-        if text and not re.fullmatch(r"\d+\*+\d*", text):
-            return text
-    for value in candidates:
-        text = str(value or "").strip()
-        if text:
+        if text and not _is_masked_phone_name(text):
             return text
     return fallback
 
@@ -264,44 +264,61 @@ def _resolve_via_user_json(client, params: dict[str, str]) -> TiebaAuthorInfo:
     return parse_author_payload(_get(client, USER_JSON_URL, params))
 
 
+def _enrich_name_from_portrait(client, info: TiebaAuthorInfo) -> TiebaAuthorInfo:
+    """panel?id= only accepts portrait tokens — never numeric UID (returns unrelated user)."""
+    if not info.portrait:
+        return info
+    try:
+        panel = _resolve_via_panel(client, {"id": info.portrait}, tieba_uid=info.tieba_uid)
+    except TiebaError:
+        return info
+    if panel.name and panel.name != info.tieba_uid:
+        info.name = panel.name
+    if panel.avatar_url:
+        info.avatar_url = panel.avatar_url
+    if panel.home_url:
+        info.home_url = panel.home_url
+    return info
+
+
 def resolve_author(client, query: str) -> TiebaAuthorInfo:
     parsed = resolve_author_query(query)
-    attempts: list[tuple[str, dict[str, str], str | None]] = []
-    if parsed["kind"] == "uid":
-        # Numeric UID: panel id= and user_json uid= (NOT id= — id= returns empty).
+    last_error: Exception | None = None
+
+    if parsed["kind"] == "uid" or (
+        parsed["kind"] == "id" and re.fullmatch(r"\d+", parsed["value"])
+    ):
+        # Numeric UID: ONLY user_json?uid= .
+        # Do NOT call panel?id=<digits> — Tieba may return a different user.
+        try:
+            info = _resolve_via_user_json(client, {"uid": parsed["value"]})
+            if info.tieba_uid != parsed["value"]:
+                info.tieba_uid = parsed["value"]
+            return _enrich_name_from_portrait(client, info)
+        except TiebaError as error:
+            raise TiebaError("无效的贴吧用户") from error
+
+    if parsed["kind"] == "id":
         attempts = [
-            ("panel", {"id": parsed["value"]}, parsed["value"]),
-            ("user_json", {"uid": parsed["value"]}, parsed["value"]),
+            ("panel", {"id": parsed["value"]}, None),
+            ("user_json", {"id": parsed["value"]}, None),
         ]
-    elif parsed["kind"] == "id":
-        value = parsed["value"]
-        if re.fullmatch(r"\d+", value):
-            attempts = [
-                ("panel", {"id": value}, value),
-                ("user_json", {"uid": value}, value),
-            ]
-        else:
-            attempts = [
-                ("panel", {"id": value}, None),
-                ("user_json", {"id": value}, None),
-            ]
     else:
         attempts = [
             ("panel", {"un": parsed["value"]}, None),
             ("user_json", {"un": parsed["value"]}, None),
         ]
 
-    last_error: Exception | None = None
     for kind, params, uid in attempts:
         try:
             if kind == "panel":
                 info = _resolve_via_panel(client, params, tieba_uid=uid)
             else:
                 info = _resolve_via_user_json(client, params)
-                if uid and info.tieba_uid != uid:
-                    info.tieba_uid = uid
             if info.portrait or info.tieba_uid:
-                return info
+                if not info.portrait and parsed["kind"] == "id":
+                    info.portrait = parsed["value"]
+                return _enrich_name_from_portrait(client, info) if info.portrait else info
         except TiebaError as error:
             last_error = error
             continue
