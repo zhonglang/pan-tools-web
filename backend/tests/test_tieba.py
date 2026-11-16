@@ -184,6 +184,45 @@ def test_enqueue_tieba_daily_only_in_window(client):
         assert jobs[0].directory.startswith("tieba-author:")
 
 
+def test_tieba_api_isolation_and_refresh(client, monkeypatch):
+    monkeypatch.setattr(
+        "app.services.tieba.resolve_author",
+        lambda client_obj, query: TiebaAuthorInfo(
+            tieba_uid="6006",
+            name="接口作者",
+            home_url="https://tieba.baidu.com/home/main?id=p6006",
+            portrait="p6006",
+        ),
+    )
+    monkeypatch.setattr(
+        "app.services.tieba.iter_posts",
+        lambda client_obj, author, limit=500, sleeper=None: [
+            TiebaPostInfo(
+                tid="66",
+                title="接口帖",
+                url="https://tieba.baidu.com/p/66",
+                view_count=9,
+            )
+        ],
+    )
+    register(client, "u1@example.com")
+    added = client.post("/api/tieba/authors", json={"query": "6006"})
+    assert added.status_code == 201
+    author_id = added.json()["id"]
+    refreshed = client.post(f"/api/tieba/authors/{author_id}/refresh")
+    assert refreshed.status_code == 200
+    posts = client.get(f"/api/tieba/authors/{author_id}/posts")
+    assert posts.status_code == 200
+    body = posts.json()
+    assert len(body) == 1
+    assert body[0]["view_count"] == 9
+    assert body[0]["delta"] is None
+    client.post("/api/auth/logout")
+    register(client, "u2@example.com")
+    assert client.get("/api/tieba/authors").json() == []
+    assert client.get(f"/api/tieba/authors/{author_id}/posts").status_code == 404
+
+
 def test_execute_tieba_sync_writes_yesterday_view_day(client, monkeypatch):
     register(client, "daily@example.com")
     monkeypatch.setattr(
