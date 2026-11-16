@@ -6,6 +6,7 @@ from app.models.library_sync import LibrarySyncSource
 from app.models.linked_rename import LinkedRenameMember
 from app.models.setting import ShareSetting
 from app.models.share import AccountStatDay, ShareLink, ShareStatSnapshot
+from app.models.tieba import TiebaAuthor, TiebaPost, TiebaPostViewDay
 from app.models.upload import UploadTask
 from app.models.usage import DailyUsage
 from app.models.user import User
@@ -23,6 +24,9 @@ __all__ = [
     "ShareLink",
     "ShareSetting",
     "ShareStatSnapshot",
+    "TiebaAuthor",
+    "TiebaPost",
+    "TiebaPostViewDay",
     "UploadTask",
     "User",
 ]

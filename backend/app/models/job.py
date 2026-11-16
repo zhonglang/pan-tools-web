@@ -11,7 +11,9 @@ class Job(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
-    account_id: Mapped[int] = mapped_column(ForeignKey("pan_accounts.id"), index=True)
+    account_id: Mapped[int | None] = mapped_column(
+        ForeignKey("pan_accounts.id"), index=True, nullable=True
+    )
     type: Mapped[str] = mapped_column(String(16))
     status: Mapped[str] = mapped_column(String(16), default="pending")
     directory: Mapped[str] = mapped_column(String(1024))
