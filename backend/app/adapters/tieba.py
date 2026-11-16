@@ -1,16 +1,18 @@
 """Baidu Tieba public author/post fetch (no login).
 
 Endpoints used:
-- Author panel: GET https://tieba.baidu.com/home/get/panel?id=UID|portrait&ie=utf-8
-                GET https://tieba.baidu.com/home/get/panel?un=USERNAME&ie=utf-8
-- Author json:  GET https://tieba.baidu.com/i/sys/user_json?uid=UID|un=USERNAME|id=portrait
-- Posts:        GET https://tieba.baidu.com/home/get/getthread?id={portrait}&pn={n}&ie=utf-8
+- Author panel: GET https://tieba.baidu.com/home/get/panel?id=portrait&ie=utf-8
+- Author json:  GET https://tieba.baidu.com/i/sys/user_json?uid=UID|un=USERNAME
+- Post titles:  GET https://tieba.baidu.com/home/get/getthread?id={portrait}&pn={n}&ie=utf-8
+- Post views:   POST http://c.tieba.baidu.com/c/u/feed/userpost (freq_num == 浏览量)
 
-Note: numeric UID must use `uid=` on user_json (not `id=`), or panel `id=UID`.
+Note: numeric UID must use user_json?uid= — never panel?id=<digits>.
+Web getthread omits view counts; client userpost.freq_num is the view count.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import time
@@ -26,6 +28,9 @@ USER_JSON_URL = "https://tieba.baidu.com/i/sys/user_json"
 PANEL_URL = "https://tieba.baidu.com/home/get/panel"
 GET_THREAD_URL = "https://tieba.baidu.com/home/get/getthread"
 SEARCH_THREAD_URL = "https://tieba.baidu.com/mo/q/search/thread"
+USERPOST_URL = "http://c.tieba.baidu.com/c/u/feed/userpost"
+CLIENT_SECRET = "tiebaclient!!!"
+CLIENT_VERSION = "8.2.2"
 POST_SOFT_LIMIT = 500
 
 
@@ -343,16 +348,126 @@ def _request_headers() -> dict[str, str]:
     }
 
 
-def _get(client, url: str, params: dict[str, Any] | None = None) -> bytes:
-    response = client.get(url, params=params, headers=_request_headers())
-    status = getattr(response, "status_code", None)
-    if status is not None and int(status) >= 400:
-        raise TiebaError("贴吧请求失败，请稍后重试")
+def _response_content(response) -> bytes:
     content = getattr(response, "content", None)
     if content is None:
         text = getattr(response, "text", "") or ""
         content = text.encode("utf-8")
     return content
+
+
+def _get(client, url: str, params: dict[str, Any] | None = None) -> bytes:
+    response = client.get(url, params=params, headers=_request_headers())
+    status = getattr(response, "status_code", None)
+    if status is not None and int(status) >= 400:
+        raise TiebaError("贴吧请求失败，请稍后重试")
+    return _response_content(response)
+
+
+def _client_signed(payload: dict[str, Any]) -> dict[str, str]:
+    body = {str(key): str(value) for key, value in payload.items()}
+    raw = "".join(f"{key}={body[key]}" for key in sorted(body)) + CLIENT_SECRET
+    body["sign"] = hashlib.md5(raw.encode("utf-8")).hexdigest().upper()
+    return body
+
+
+def _post_form(client, url: str, data: dict[str, str], *, user_agent: str) -> bytes:
+    response = client.post(
+        url,
+        data=data,
+        headers={
+            "User-Agent": user_agent,
+            "Content-Type": "application/x-www-form-urlencoded",
+        },
+    )
+    status = getattr(response, "status_code", None)
+    if status is not None and int(status) >= 400:
+        raise TiebaError("贴吧请求失败，请稍后重试")
+    return _response_content(response)
+
+
+def parse_userpost_payload(raw: str | bytes) -> list[TiebaPostInfo]:
+    """Parse client userpost list; freq_num is the public view count."""
+    data = _load_json(raw)
+    if not isinstance(data, dict):
+        return []
+    rows = data.get("post_list")
+    if not isinstance(rows, list):
+        return []
+    posts: list[TiebaPostInfo] = []
+    seen: set[str] = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        tid = row.get("thread_id") or row.get("tid") or row.get("id")
+        if tid is None or str(tid).strip() == "":
+            continue
+        tid_text = str(tid).strip()
+        if tid_text in seen:
+            continue
+        seen.add(tid_text)
+        title = str(row.get("title") or "").strip()
+        if not title:
+            abstract = str(row.get("abstract") or "").strip()
+            title = abstract[:80] if abstract else tid_text
+        posts.append(
+            TiebaPostInfo(
+                tid=tid_text,
+                title=title,
+                url=f"https://tieba.baidu.com/p/{tid_text}",
+                view_count=_as_int(row.get("freq_num") or row.get("view_num")),
+            )
+        )
+    return posts
+
+
+def fetch_userpost_pages(
+    client,
+    uid: str,
+    *,
+    limit: int = POST_SOFT_LIMIT,
+    sleeper: Callable[[float], None] | None = None,
+) -> list[TiebaPostInfo]:
+    sleep = sleeper or time.sleep
+    collected: list[TiebaPostInfo] = []
+    seen: set[str] = set()
+    page = 1
+    while len(collected) < limit and page <= 40:
+        payload = _client_signed(
+            {
+                "uid": uid,
+                "pn": str(page),
+                "rn": "50",
+                "_client_type": "2",
+                "_client_version": CLIENT_VERSION,
+                "_client_id": f"wappc_{int(time.time() * 1000)}",
+                "_phone_imei": "000000000000000",
+                "net_type": "1",
+            }
+        )
+        raw = _post_form(
+            client,
+            USERPOST_URL,
+            payload,
+            user_agent=f"bdtieba/{CLIENT_VERSION}",
+        )
+        batch = parse_userpost_payload(raw)
+        if not batch:
+            break
+        grew = False
+        for post in batch:
+            if post.tid in seen:
+                continue
+            seen.add(post.tid)
+            collected.append(post)
+            grew = True
+            if len(collected) >= limit:
+                break
+        if not grew:
+            break
+        page += 1
+        sleep(0.25)
+    return collected[:limit]
 
 
 def _resolve_via_panel(client, params: dict[str, str], *, tieba_uid: str | None = None) -> TiebaAuthorInfo:
@@ -430,19 +545,15 @@ def resolve_author(client, query: str) -> TiebaAuthorInfo:
     raise TiebaError("无效的贴吧用户") from last_error
 
 
-def iter_posts(
+def _iter_getthread_posts(
     client,
     author: TiebaAuthorInfo,
     *,
-    limit: int = POST_SOFT_LIMIT,
-    sleeper: Callable[[float], None] | None = None,
+    limit: int,
+    sleeper: Callable[[float], None],
 ) -> list[TiebaPostInfo]:
-    if limit <= 0:
-        return []
-    sleep = sleeper or time.sleep
     portrait = author.portrait
     if not portrait:
-        # refresh portrait via uid/home resolve
         refreshed = resolve_author(client, author.tieba_uid)
         portrait = refreshed.portrait
         if portrait:
@@ -451,7 +562,7 @@ def iter_posts(
             author.avatar_url = refreshed.avatar_url or author.avatar_url
             author.name = author.name or refreshed.name
     if not portrait:
-        raise TiebaError("无法获取作者作品列表")
+        return []
     collected: list[TiebaPostInfo] = []
     seen: set[str] = set()
     page = 1
@@ -476,5 +587,63 @@ def iter_posts(
         if not parse_posts_has_more(raw):
             break
         page += 1
-        sleep(0.35)
+        sleeper(0.35)
     return collected[:limit]
+
+
+def iter_posts(
+    client,
+    author: TiebaAuthorInfo,
+    *,
+    limit: int = POST_SOFT_LIMIT,
+    sleeper: Callable[[float], None] | None = None,
+) -> list[TiebaPostInfo]:
+    if limit <= 0:
+        return []
+    sleep = sleeper or time.sleep
+    if not author.tieba_uid.isdigit():
+        enrich_author_uid(client, author)
+    web_posts = _iter_getthread_posts(client, author, limit=limit, sleeper=sleep)
+    if not author.tieba_uid.isdigit():
+        if not web_posts:
+            raise TiebaError("无法获取作者作品列表")
+        return web_posts
+
+    try:
+        # Pull a full view map (up to soft limit) so web titles can be filled even when
+        # the caller only asks for a short preview list.
+        client_posts = fetch_userpost_pages(
+            client, author.tieba_uid, limit=POST_SOFT_LIMIT, sleeper=sleep
+        )
+    except TiebaError:
+        client_posts = []
+    views = {post.tid: post.view_count for post in client_posts}
+    client_titles = {
+        post.tid: post.title
+        for post in client_posts
+        if post.title and post.title != post.tid
+    }
+
+    merged: list[TiebaPostInfo] = []
+    seen: set[str] = set()
+    for post in web_posts:
+        title = post.title or client_titles.get(post.tid) or post.tid
+        merged.append(
+            TiebaPostInfo(
+                tid=post.tid,
+                title=title,
+                url=post.url,
+                view_count=views.get(post.tid, post.view_count),
+            )
+        )
+        seen.add(post.tid)
+    for post in client_posts:
+        if post.tid in seen:
+            continue
+        merged.append(post)
+        seen.add(post.tid)
+        if len(merged) >= limit:
+            break
+    if not merged:
+        raise TiebaError("无法获取作者作品列表")
+    return merged[:limit]

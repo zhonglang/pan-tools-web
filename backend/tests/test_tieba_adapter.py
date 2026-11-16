@@ -6,6 +6,7 @@ from app.adapters.tieba import (
     parse_author_payload,
     parse_panel_payload,
     parse_posts_payload,
+    parse_userpost_payload,
     resolve_author,
     resolve_author_query,
 )
@@ -119,3 +120,14 @@ def test_parse_posts_payload_fixture():
     assert posts[0].view_count == 1520
     assert posts[0].url == "https://tieba.baidu.com/p/111222333"
     assert posts[1].view_count == 88
+
+
+def test_parse_userpost_payload_uses_freq_num_as_views():
+    raw = (FIXTURES / "userpost_page1.json").read_text(encoding="utf-8")
+    posts = parse_userpost_payload(raw)
+    assert len(posts) == 2
+    assert posts[0].tid == "11199862788"
+    assert posts[0].view_count == 62
+    assert posts[1].tid == "11199618950"
+    assert posts[1].view_count == 1187
+    assert posts[1].title == "《回乡》"
