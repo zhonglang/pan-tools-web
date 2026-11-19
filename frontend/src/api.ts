@@ -113,6 +113,8 @@ export type TiebaAuthor = {
   name: string;
   home_url: string;
   avatar_url: string | null;
+  pinned: boolean;
+  post_count: number;
   last_synced_at: string | null;
 };
 
@@ -153,6 +155,7 @@ export type LibraryItem = {
   latest_episode: number | null;
   previous_episode?: number | null;
   xunlei_url: string;
+  xunlei_url_backup?: string;
   quark_url: string;
   baidu_url: string;
   updated_at?: string | null;
@@ -272,6 +275,8 @@ export const api = {
       body: JSON.stringify({ plan, plan_expires_at: planExpiresAt }),
     }),
   accounts: () => request<PanAccount[]>("/api/accounts"),
+  unbindAccount: (accountId: number) =>
+    request<{ ok: boolean }>(`/api/accounts/${accountId}`, { method: "DELETE" }),
   startPanLogin: (provider: "baidu" | "quark" | "xunlei", accountId?: number) =>
     request<{ id: string; status: string; nickname: string | null }>(`/api/accounts/${provider}/login`, {
       method: "POST",
@@ -459,6 +464,11 @@ export const api = {
   tiebaAuthors: () => request<TiebaAuthor[]>("/api/tieba/authors"),
   addTiebaAuthor: (query: string) =>
     request<TiebaAuthor>("/api/tieba/authors", { method: "POST", body: JSON.stringify({ query }) }),
+  pinTiebaAuthor: (id: number, pinned: boolean) =>
+    request<TiebaAuthor>(`/api/tieba/authors/${id}/pin`, {
+      method: "PATCH",
+      body: JSON.stringify({ pinned }),
+    }),
   deleteTiebaAuthor: (id: number) =>
     request<{ ok: boolean }>(`/api/tieba/authors/${id}`, { method: "DELETE" }),
   tiebaPosts: (authorId: number) => request<TiebaPost[]>(`/api/tieba/authors/${authorId}/posts`),

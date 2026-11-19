@@ -155,6 +155,20 @@ export default function AccountsPage() {
     setAccounts(await api.accounts());
   }
 
+  async function unbind(account: PanAccount) {
+    const ok = window.confirm(
+      `确定解绑「${account.nickname}」？相关任务与统计将一并删除，且不可恢复。`,
+    );
+    if (!ok) return;
+    setError("");
+    try {
+      await api.unbindAccount(account.id);
+      await load();
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "解绑失败");
+    }
+  }
+
   useEffect(() => {
     load()
       .catch((caught: Error) => setError(caught.message))
@@ -200,20 +214,25 @@ export default function AccountsPage() {
               </div>
               <span className="rounded-full bg-muted px-3 py-1 text-xs font-semibold text-ink">{statusName(account.status)}</span>
             </div>
-            {account.provider === "baidu" || account.provider === "quark" || account.provider === "xunlei" ? (
-              <button
-                type="button"
-                onClick={() =>
-                  setLoginFor({
-                    provider: account.provider === "quark" ? "quark" : account.provider === "xunlei" ? "xunlei" : "baidu",
-                    accountId: account.id,
-                  })
-                }
-                className="btn btn-secondary mt-4"
-              >
-                重新登录
+            <div className="mt-4 flex flex-wrap gap-2">
+              {account.provider === "baidu" || account.provider === "quark" || account.provider === "xunlei" ? (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setLoginFor({
+                      provider: account.provider === "quark" ? "quark" : account.provider === "xunlei" ? "xunlei" : "baidu",
+                      accountId: account.id,
+                    })
+                  }
+                  className="btn btn-secondary"
+                >
+                  重新登录
+                </button>
+              ) : null}
+              <button type="button" onClick={() => void unbind(account)} className="btn btn-secondary">
+                解绑
               </button>
-            ) : null}
+            </div>
           </article>
         ))}
       </section>
