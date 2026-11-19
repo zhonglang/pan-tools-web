@@ -1,9 +1,17 @@
 from datetime import datetime, timedelta, timezone
 
 import httpx
+from sqlalchemy import func, select
 
 from app.core.crypto import encrypt_cookie
-from app.models import PanAccount
+from app.models import (
+    AccountStatDay,
+    Job,
+    JobItem,
+    PanAccount,
+    ShareLink,
+    ShareStatSnapshot,
+)
 
 KEY = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
 SECRET = "BDUSS=super-secret-cookie-value"
@@ -107,3 +115,101 @@ def test_paid_user_stops_at_five_accounts(client):
     denied = client.post("/api/accounts/baidu/login", json={})
     assert denied.status_code == 422
     assert denied.json()["detail"] == "最多绑定 5 个百度账号"
+
+
+def test_unbind_account_removes_row(client):
+    user = register(client, email="unbind@example.com")
+    account_id = save_account(client, user["id"], "baidu", "要解绑")
+    removed = client.delete(f"/api/accounts/{account_id}")
+    assert removed.status_code == 200
+    assert removed.json() == {"ok": True}
+    missing = client.delete(f"/api/accounts/{account_id}")
+    assert missing.status_code == 404
+    assert missing.json()["detail"] == "账号不存在"
+    assert client.get("/api/accounts").json() == []
+
+
+def test_unbind_cascades_related_rows(client):
+    user = register(client, email="unbind-cascade@example.com")
+    account_id = save_account(client, user["id"], "baidu", "有历史")
+    now = datetime.now(timezone.utc)
+    with client.app.state.session_factory() as session:
+        job = Job(
+            user_id=user["id"],
+            account_id=account_id,
+            type="transfer",
+            status="pending",
+            directory="/",
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(job)
+        session.flush()
+        session.add(
+            JobItem(
+                job_id=job.id,
+                status="pending",
+                input_text="https://example.com",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        share = ShareLink(
+            user_id=user["id"],
+            account_id=account_id,
+            name="分享",
+            path="/a",
+            url="https://pan.baidu.com/s/1",
+            created_at=now,
+        )
+        session.add(share)
+        session.flush()
+        session.add(
+            ShareStatSnapshot(
+                share_link_id=share.id,
+                account_id=account_id,
+                view_count=1,
+                transfer_count=0,
+                download_count=0,
+                taken_at=now,
+            )
+        )
+        session.add(
+            AccountStatDay(
+                account_id=account_id,
+                stat_date=now.date(),
+                transfer_total=0,
+                view_total=1,
+                download_total=0,
+                link_total=1,
+                updated_at=now,
+            )
+        )
+        session.commit()
+    assert client.delete(f"/api/accounts/{account_id}").json() == {"ok": True}
+    with client.app.state.session_factory() as session:
+        assert session.get(PanAccount, account_id) is None
+        assert (
+            session.scalar(
+                select(func.count()).select_from(Job).where(Job.account_id == account_id)
+            )
+            == 0
+        )
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(ShareLink)
+                .where(ShareLink.account_id == account_id)
+            )
+            == 0
+        )
+
+
+def test_unbind_other_users_account_is_404(client):
+    owner = register(client, email="owner@example.com")
+    account_id = save_account(client, owner["id"], "quark", "别人的")
+    client.post("/api/auth/logout")
+    register(client, email="intruder@example.com")
+    response = client.delete(f"/api/accounts/{account_id}")
+    assert response.status_code == 404
+    assert response.json()["detail"] == "账号不存在"

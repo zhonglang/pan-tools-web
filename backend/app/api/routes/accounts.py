@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from app.core.crypto import decrypt_cookie, encrypt_cookie
 from app.core.deps import get_current_user, get_db, now_utc
 from app.crud.accounts import add as add_account
-from app.crud.accounts import count_valid, get_for_user, list_for_user
+from app.crud.accounts import count_valid, delete_for_user, get_for_user, list_for_user
 from app.models import (
     DownloadTask,
     Job,
@@ -243,6 +243,17 @@ def update_cookie(
     now: datetime = Depends(now_utc),
 ) -> AccountOut:
     raise HTTPException(status_code=422, detail="请使用扫码登录")
+
+
+@router.delete("/{account_id}")
+def unbind_account(
+    account_id: int,
+    session: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict[str, bool]:
+    if not delete_for_user(session, user.id, account_id):
+        raise HTTPException(status_code=404, detail="账号不存在")
+    return {"ok": True}
 
 
 def _login_out(item) -> BaiduLoginOut:
