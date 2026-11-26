@@ -51,6 +51,63 @@ def test_parse_jsonp():
     assert payload["data"]["qrid"] == "abc"
 
 
+def test_poll_qr_maps_retcodes(monkeypatch):
+    class FakeResponse:
+        def __init__(self, text):
+            self.status_code = 200
+            self.text = text
+            self.cookies = type("C", (), {"jar": []})()
+
+    class FakeClient:
+        def __init__(self, text):
+            self.text = text
+
+        def get(self, *args, **kwargs):
+            return FakeResponse(self.text)
+
+    waiting = weibo_login.poll_qr(
+        FakeClient(
+            'window.STK_1 && STK_1({"retcode":50114001,"msg":"未使用","data":null});'
+        ),
+        "q",
+    )
+    assert waiting.status == "waiting"
+
+    scanned = weibo_login.poll_qr(
+        FakeClient(
+            'window.STK_1 && STK_1({"retcode":50114002,"msg":"已扫","data":null});'
+        ),
+        "q",
+    )
+    assert scanned.status == "scanned"
+
+    expired = weibo_login.poll_qr(
+        FakeClient(
+            'window.STK_1 && STK_1({"retcode":50114003,"msg":"超时","data":null});'
+        ),
+        "q",
+    )
+    assert expired.status == "expired"
+
+    calls = {"n": 0}
+
+    def fake_exchange(client, alt):
+        calls["n"] += 1
+        assert alt == "ALT-x"
+        return "SUB=1; SUBP=2"
+
+    monkeypatch.setattr(weibo_login, "_exchange_alt", fake_exchange)
+    ready = weibo_login.poll_qr(
+        FakeClient(
+            'window.STK_1 && STK_1({"retcode":20000000,"msg":"succ","data":{"alt":"ALT-x"}});'
+        ),
+        "q",
+    )
+    assert ready.status == "ready"
+    assert ready.cookie == "SUB=1; SUBP=2"
+    assert calls["n"] == 1
+
+
 def test_start_qr_fetches_image_url():
     calls: list[tuple[str, dict]] = []
 
