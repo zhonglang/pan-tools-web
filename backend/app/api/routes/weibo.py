@@ -1,35 +1,30 @@
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import quote
 
 import httpx
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import RedirectResponse
+from fastapi.responses import Response
 from sqlalchemy.orm import Session
 
-from app.adapters.weibo import (
-    WeiboApiError,
-    build_authorize_url,
-    exchange_code,
-    fetch_user,
-)
+from app.adapters.weibo import WeiboApiError, fetch_profile
 from app.api.routes.transfers import to_job
-from app.core.config import get_settings
 from app.core.deps import get_current_user, get_db, now_utc
 from app.crud.jobs import items_for
 from app.models import User
+from app.pans.weibo_login import QrLoginFailed, poll_qr, start_qr
 from app.schemas import JobOut
-from app.schemas.weibo import OkOut, WeiboAccountOut, WeiboOAuthStartOut
+from app.schemas.weibo import OkOut, WeiboAccountOut, WeiboLoginOut, WeiboLoginStartIn
+from app.services.baidu_login_sessions import LoginSessionStore
 from app.services.membership import can_use_paid_features
 from app.services.weibo import (
     WeiboServiceError,
+    check_account,
     create_post_job,
     delete_account,
+    get_account,
     list_accounts,
-    require_weibo_config,
     upsert_account,
 )
-from app.services.weibo_oauth import issue_state, take_state
 
 router = APIRouter(prefix="/api/weibo", tags=["weibo"])
 PAID_ONLY = "该功能仅对付费会员开放"
@@ -53,11 +48,12 @@ def _pan_client(request: Request) -> httpx.Client:
     return client
 
 
-def _frontend_weibo(query: str) -> str:
-    base = (get_settings().weibo_frontend_base or "").rstrip("/")
-    if not base:
-        base = ""
-    return f"{base}/weibo?{query}"
+def get_weibo_login_store(request: Request) -> LoginSessionStore:
+    store = getattr(request.app.state, "weibo_login_sessions", None)
+    if store is None:
+        store = LoginSessionStore()
+        request.app.state.weibo_login_sessions = store
+    return store
 
 
 @router.get("/accounts", response_model=list[WeiboAccountOut])
@@ -69,67 +65,120 @@ def read_accounts(
     return [WeiboAccountOut.model_validate(row) for row in list_accounts(session, user.id)]
 
 
-@router.get("/oauth/start", response_model=WeiboOAuthStartOut)
-def oauth_start(user: User = Depends(get_current_user)):
-    _paid(user)
-    try:
-        app_key, _, redirect_uri, _ = require_weibo_config()
-    except WeiboServiceError as error:
-        raise HTTPException(status_code=422, detail=str(error)) from error
-    state = issue_state(user.id)
-    return WeiboOAuthStartOut(
-        authorize_url=build_authorize_url(app_key, redirect_uri, state)
-    )
-
-
-@router.get("/oauth/callback")
-def oauth_callback(
+@router.post("/login", response_model=WeiboLoginOut, status_code=201)
+def start_weibo_login(
+    body: WeiboLoginStartIn,
     request: Request,
-    code: str | None = None,
-    state: str | None = None,
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_db),
+):
+    _paid(user)
+    if body.account_id is not None and get_account(session, user.id, body.account_id) is None:
+        raise HTTPException(status_code=404, detail="账号不存在")
+    try:
+        started = start_qr(_pan_client(request))
+    except QrLoginFailed as exc:
+        raise HTTPException(
+            status_code=502, detail="暂时无法打开微博登录，请稍后再试"
+        ) from exc
+    item = get_weibo_login_store(request).create(
+        user_id=user.id,
+        account_id=body.account_id,
+        sign=started.qrid,
+        gid="weibo",
+        image=started.image,
+        content_type=started.content_type,
+    )
+    return WeiboLoginOut(id=item.id, status=item.status, nickname=None)
+
+
+@router.get("/login/{session_id}/qrcode")
+def weibo_login_qrcode(
+    session_id: str,
+    request: Request,
+    user: User = Depends(get_current_user),
+):
+    _paid(user)
+    item = get_weibo_login_store(request).get(session_id, user.id)
+    if item is None or item.status == "expired":
+        raise HTTPException(status_code=404, detail="登录已过期，请重新发起")
+    return Response(content=item.image, media_type=item.content_type)
+
+
+@router.get("/login/{session_id}", response_model=WeiboLoginOut)
+def weibo_login_status(
+    session_id: str,
+    request: Request,
+    user: User = Depends(get_current_user),
     session: Session = Depends(get_db),
     now: datetime = Depends(now_utc),
 ):
-    if not code or not state:
-        return RedirectResponse(_frontend_weibo("error=" + quote("缺少授权参数")))
-    user_id = take_state(state)
-    if user_id is None:
-        return RedirectResponse(_frontend_weibo("error=" + quote("授权已过期，请重试")))
+    _paid(user)
+    store = get_weibo_login_store(request)
+    item = store.get(session_id, user.id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="登录已过期，请重新发起")
+    if item.status in {"ready", "expired"}:
+        return WeiboLoginOut(id=item.id, status=item.status, nickname=item.nickname)
     try:
-        app_key, app_secret, redirect_uri, _ = require_weibo_config()
-        token = exchange_code(
-            _pan_client(request),
-            app_key=app_key,
-            app_secret=app_secret,
-            redirect_uri=redirect_uri,
-            code=code,
-        )
-        profile = fetch_user(_pan_client(request), token["access_token"], token["uid"])
-        avatar = profile.get("avatar_large")
-        if not isinstance(avatar, str):
-            avatar = profile.get("profile_image_url")
-        if not isinstance(avatar, str):
-            avatar = None
+        polled = poll_qr(_pan_client(request), item.sign)
+    except QrLoginFailed as exc:
+        store.mark(session_id, user.id, "expired")
+        raise HTTPException(status_code=502, detail=str(exc) or "扫码失败") from exc
+    if polled.status in {"waiting", "scanned"}:
+        store.mark(session_id, user.id, polled.status)
+        return WeiboLoginOut(id=item.id, status=polled.status, nickname=None)
+    if polled.status != "ready" or not polled.cookie:
+        store.mark(session_id, user.id, "expired")
+        return WeiboLoginOut(id=item.id, status="expired", nickname=None)
+    try:
+        profile = fetch_profile(_pan_client(request), polled.cookie)
         upsert_account(
             session,
-            user_id,
-            weibo_uid=token["uid"],
-            screen_name=str(
-                profile.get("screen_name") or profile.get("name") or token["uid"]
-            ),
-            avatar_url=avatar,
-            access_token=token["access_token"],
-            expires_in=token["expires_in"],
+            user.id,
+            weibo_uid=profile["uid"],
+            screen_name=profile["screen_name"],
+            avatar_url=profile["avatar_url"] or None,
+            cookie=polled.cookie,
             now=now,
         )
         session.commit()
+        store.mark(
+            session_id,
+            user.id,
+            "ready",
+            cookie=polled.cookie,
+            nickname=profile["screen_name"],
+        )
+        return WeiboLoginOut(
+            id=item.id, status="ready", nickname=profile["screen_name"]
+        )
     except (WeiboApiError, WeiboServiceError) as error:
         session.rollback()
-        return RedirectResponse(_frontend_weibo("error=" + quote(str(error))))
-    except Exception:
-        session.rollback()
-        return RedirectResponse(_frontend_weibo("error=" + quote("绑定失败")))
-    return RedirectResponse(_frontend_weibo("bound=1"))
+        store.mark(session_id, user.id, "expired")
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@router.post("/accounts/{account_id}/check", response_model=WeiboAccountOut)
+def check_weibo_account(
+    account_id: int,
+    request: Request,
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_db),
+    now: datetime = Depends(now_utc),
+):
+    _paid(user)
+    try:
+        account = check_account(session, _pan_client(request), user.id, account_id, now)
+        session.commit()
+    except WeiboServiceError as error:
+        detail = str(error)
+        if detail == "账号不存在":
+            session.rollback()
+            raise HTTPException(status_code=404, detail=detail) from error
+        session.commit()
+        raise HTTPException(status_code=422, detail=detail) from error
+    return WeiboAccountOut.model_validate(account)
 
 
 @router.delete("/accounts/{account_id}", response_model=OkOut)
