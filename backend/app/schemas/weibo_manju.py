@@ -29,3 +29,4 @@ class WeiboManjuPostIn(BaseModel):
     code: str | None = None
     account_ids: list[int] = Field(min_length=1)
     weibo_texts: list[str] | None = None
+    tieba: WeiboManjuTiebaOut | None = None

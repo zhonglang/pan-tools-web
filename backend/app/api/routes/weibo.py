@@ -17,6 +17,7 @@ from app.schemas.weibo import OkOut, WeiboAccountOut, WeiboLoginOut, WeiboLoginS
 from app.schemas.weibo_manju import (
     WeiboManjuGenerateIn,
     WeiboManjuGenerateOut,
+    WeiboManjuPostIn,
     WeiboManjuTiebaOut,
 )
 from app.services.baidu_login_sessions import LoginSessionStore
@@ -31,7 +32,7 @@ from app.services.weibo import (
     retry_failed_post,
     upsert_account,
 )
-from app.services.weibo_manju import generate_copy
+from app.services.weibo_manju import create_manju_post_job, generate_copy
 
 router = APIRouter(prefix="/api/weibo", tags=["weibo"])
 PAID_ONLY = "该功能仅对付费会员开放"
@@ -272,3 +273,34 @@ def generate_manju_copy(
         weibo_texts=result["weibo_texts"],
         tieba=WeiboManjuTiebaOut(**result["tieba"]),
     )
+
+
+@router.post("/manju/posts", response_model=JobOut, status_code=201)
+def create_manju_post(
+    body: WeiboManjuPostIn,
+    request: Request,
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_db),
+    now: datetime = Depends(now_utc),
+):
+    _paid(user)
+    tieba = None
+    if body.tieba is not None:
+        tieba = {"title": body.tieba.title, "body": body.tieba.body}
+    try:
+        job = create_manju_post_job(
+            session,
+            _pan_client(request),
+            user.id,
+            title=body.title,
+            code=body.code,
+            account_ids=list(body.account_ids),
+            weibo_texts=body.weibo_texts,
+            now=now,
+            tieba=tieba,
+        )
+        session.commit()
+    except WeiboServiceError as error:
+        session.rollback()
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    return to_job(job, items_for(session, job.id))

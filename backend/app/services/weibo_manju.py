@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import json
+import random
+from datetime import datetime, timezone
+from pathlib import Path
+
 from sqlalchemy.orm import Session
 
 from app.adapters import doubao as doubao_adapter
 from app.core.config import get_settings
-from app.models import AppSetting
-from app.services.weibo import WeiboServiceError
+from app.models import AppSetting, Job, WeiboManjuRun
+from app.services.weibo import WeiboServiceError, create_post_job, get_account
 
 PROMPT_KEY = "weibo_manju_prompt"
 DEFAULT_WEIBO_MANJU_PROMPT = """你是 AI 漫剧文案写手，严格遵守下面全部规则：
@@ -25,6 +30,12 @@ DEFAULT_WEIBO_MANJU_PROMPT = """你是 AI 漫剧文案写手，严格遵守下�
 {"weibo":["文案1","文案2"],"tieba":{"title":"...","body":"..."}}
 其中 weibo 数组长度必须等于用户指定的 N。
 """
+
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".gif"}
+
+
+def _aware(now: datetime) -> datetime:
+    return now if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
 
 
 def get_prompt(session: Session) -> str:
@@ -90,3 +101,102 @@ def generate_copy(
         "weibo_texts": parsed["weibo"],
         "tieba": parsed["tieba"],
     }
+
+
+def pick_images(root: str, code: str, k: int = 3) -> list[Path]:
+    folder = Path(root) / code
+    if not folder.is_dir():
+        raise WeiboServiceError("找不到编号对应的图片目录")
+    files = [
+        path
+        for path in folder.iterdir()
+        if path.is_file() and path.suffix.lower() in IMAGE_EXTS
+    ]
+    if not files:
+        return []
+    return random.sample(files, k=min(k, len(files)))
+
+
+def create_manju_post_job(
+    session: Session,
+    client,
+    user_id: int,
+    *,
+    title: str,
+    code: str | None,
+    account_ids: list[int],
+    weibo_texts: list[str] | None,
+    now: datetime,
+    tieba: dict | None = None,
+) -> Job:
+    moment = _aware(now)
+    body_title = (title or "").strip()
+    if not body_title:
+        raise WeiboServiceError("请填写漫剧更新标题")
+    if not account_ids:
+        raise WeiboServiceError("请选择微博账号")
+    cleaned_code = (code or "").strip() or None
+
+    if weibo_texts is None:
+        generated = generate_copy(session, client, body_title, len(account_ids))
+        texts = list(generated["weibo_texts"])
+        tieba_data = generated["tieba"]
+    else:
+        texts = [str(item).strip() for item in weibo_texts]
+        if len(texts) != len(account_ids):
+            raise WeiboServiceError("文案条数必须与账号数一致")
+        if any(not item for item in texts):
+            raise WeiboServiceError("文案不能为空")
+        if tieba and isinstance(tieba, dict):
+            tieba_data = {
+                "title": str(tieba.get("title") or "").strip(),
+                "body": str(tieba.get("body") or "").strip(),
+            }
+        else:
+            tieba_data = {"title": "", "body": ""}
+
+    root = (get_settings().weibo_manju_image_root or "").strip()
+    per_account_images: dict[int, list[tuple[str, bytes]]] = {}
+    for account_id in account_ids:
+        account = get_account(session, user_id, account_id)
+        if account is None:
+            raise WeiboServiceError("账号不存在")
+        if account.status != "valid":
+            raise WeiboServiceError(f"「{account.screen_name}」已失效，请重新扫码")
+        if cleaned_code:
+            if not root:
+                raise WeiboServiceError(
+                    "未配置漫剧图片根目录（WEIBO_MANJU_IMAGE_ROOT）"
+                )
+            picked = pick_images(root, cleaned_code, 3)
+            per_account_images[account_id] = [
+                (path.name, path.read_bytes()) for path in picked
+            ]
+        else:
+            per_account_images[account_id] = []
+
+    job = create_post_job(
+        session,
+        user_id,
+        account_ids,
+        body_title,
+        [],
+        moment,
+        texts=texts,
+        per_account_images=per_account_images,
+        directory_label=body_title[:80],
+    )
+    session.add(
+        WeiboManjuRun(
+            user_id=user_id,
+            job_id=job.id,
+            title=body_title,
+            code=cleaned_code,
+            tieba_title=str(tieba_data.get("title") or ""),
+            tieba_body=str(tieba_data.get("body") or ""),
+            weibo_texts_json=json.dumps(texts, ensure_ascii=False),
+            created_at=moment,
+        )
+    )
+    session.flush()
+    return job
