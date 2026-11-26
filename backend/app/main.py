@@ -27,6 +27,7 @@ from app.api.routes import (
     stats,
     tieba,
     transfers,
+    weibo,
 )
 
 
@@ -61,6 +62,7 @@ def create_app() -> FastAPI:
     app.include_router(stats.router)
     app.include_router(library.router)
     app.include_router(tieba.router)
+    app.include_router(weibo.router)
     return app
 
 

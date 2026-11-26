@@ -16,6 +16,7 @@ import SettingsPage from "./pages/SettingsPage";
 import StatsPage from "./pages/StatsPage";
 import TiebaPage from "./pages/TiebaPage";
 import TransferPage from "./pages/TransferPage";
+import WeiboPage from "./pages/WeiboPage";
 
 export default function App() {
   const [user, setUser] = useState<User | null>(null);
@@ -98,6 +99,18 @@ export default function App() {
           user ? (
             <AppShell user={user} onLogout={onLogout}>
               <TiebaPage />
+            </AppShell>
+          ) : (
+            <Navigate to="/login" />
+          )
+        }
+      />
+      <Route
+        path="/weibo"
+        element={
+          user ? (
+            <AppShell user={user} onLogout={onLogout}>
+              <WeiboPage user={user} />
             </AppShell>
           ) : (
             <Navigate to="/login" />

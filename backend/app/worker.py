@@ -12,8 +12,9 @@ from app.services.shares import execute_share
 from app.services.stats import enqueue_daily_syncs, execute_sync
 from app.services.tieba import enqueue_tieba_daily, execute_tieba_sync
 from app.services.transfers import execute_job, reclaim_stale
+from app.services.weibo import execute_weibo_post
 
-JOB_TYPES = ("transfer", "share", "sync", "tieba_sync")
+JOB_TYPES = ("transfer", "share", "sync", "tieba_sync", "weibo_post")
 
 
 def run_once(session_factory, client: httpx.Client) -> bool:
@@ -36,15 +37,37 @@ def run_once(session_factory, client: httpx.Client) -> bool:
         if job is None:
             session.commit()
             return False
-        if job.type == "share":
-            execute_share(session, client, job, sleeper=time.sleep, now=now)
-        elif job.type == "sync":
-            execute_sync(session, client, job, sleeper=time.sleep, now=now)
-        elif job.type == "tieba_sync":
-            execute_tieba_sync(session, client, job, sleeper=time.sleep, now=now)
-        else:
-            execute_job(session, client, job, sleeper=time.sleep, now=now)
-        session.commit()
+        job_id = job.id
+        job_type = job.type
+        print(f"[worker] start job={job_id} type={job_type}", flush=True)
+        try:
+            if job.type == "share":
+                execute_share(session, client, job, sleeper=time.sleep, now=now)
+            elif job.type == "sync":
+                execute_sync(session, client, job, sleeper=time.sleep, now=now)
+            elif job.type == "tieba_sync":
+                execute_tieba_sync(session, client, job, sleeper=time.sleep, now=now)
+            elif job.type == "weibo_post":
+                execute_weibo_post(session, client, job, now=now)
+            else:
+                execute_job(session, client, job, sleeper=time.sleep, now=now)
+            session.commit()
+            print(
+                f"[worker] done job={job_id} type={job_type} status={job.status}",
+                flush=True,
+            )
+        except Exception as error:
+            session.rollback()
+            try:
+                stuck = session.get(Job, job_id)
+                if stuck is not None and stuck.status == "running":
+                    stuck.status = "failed"
+                    stuck.error = (str(error).strip() or "worker 异常")[:500]
+                    stuck.updated_at = now_utc()
+                    session.commit()
+            except Exception:
+                session.rollback()
+            print(f"[worker] crash job={job_id}: {error!r}", flush=True)
         return True
 
 
@@ -57,6 +80,7 @@ def main() -> None:
     with session_factory() as session:
         ensure_admin(session, settings)
     client = httpx.Client()
+    print("[worker] ready", flush=True)
     try:
         while True:
             worked = run_once(session_factory, client)

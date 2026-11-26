@@ -18,11 +18,13 @@ const typeName: Record<string, string> = {
   share: "分享",
   sync: "同步",
   tieba_sync: "贴吧同步",
+  weibo_post: "发微博",
 };
 
 function directoryText(job: JobSummary) {
   if (job.type === "sync" && job.directory === "daily-close") return "凌晨同步";
   if (job.type === "tieba_sync") return job.directory_label || "贴吧作者";
+  if (job.type === "weibo_post") return job.directory_label || "发博";
   return job.directory_label || job.directory;
 }
 
@@ -31,6 +33,7 @@ function taskStatus(job: JobSummary) {
     if (job.type === "share") return "正在分享";
     if (job.type === "sync") return "正在同步";
     if (job.type === "tieba_sync") return "正在同步贴吧";
+    if (job.type === "weibo_post") return "正在发博";
     return "正在转存";
   }
   return statusName[job.status] ?? job.status;
@@ -119,6 +122,8 @@ export default function JobsPage() {
             { value: "transfer", label: "转存" },
             { value: "share", label: "分享" },
             { value: "sync", label: "同步" },
+            { value: "tieba_sync", label: "贴吧同步" },
+            { value: "weibo_post", label: "发微博" },
           ]}
           value={typeFilter}
           onChange={setTypeFilter}

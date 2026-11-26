@@ -18,6 +18,17 @@ export type PanAccount = {
   last_synced_at?: string | null;
 };
 
+export type WeiboAccount = {
+  id: number;
+  weibo_uid: string;
+  screen_name: string;
+  avatar_url: string | null;
+  status: string;
+  expires_at: string;
+  created_at: string;
+  updated_at: string;
+};
+
 export type DirEntry = {
   name: string;
   path: string;
@@ -277,6 +288,17 @@ export const api = {
   accounts: () => request<PanAccount[]>("/api/accounts"),
   unbindAccount: (accountId: number) =>
     request<{ ok: boolean }>(`/api/accounts/${accountId}`, { method: "DELETE" }),
+  weiboAccounts: () => request<WeiboAccount[]>("/api/weibo/accounts"),
+  weiboOAuthStart: () => request<{ authorize_url: string }>("/api/weibo/oauth/start"),
+  unbindWeiboAccount: (accountId: number) =>
+    request<{ ok: boolean }>(`/api/weibo/accounts/${accountId}`, { method: "DELETE" }),
+  createWeiboPost: (accountIds: number[], text: string, images: File[]) => {
+    const body = new FormData();
+    body.append("text", text);
+    for (const id of accountIds) body.append("account_ids", String(id));
+    for (const file of images) body.append("images", file);
+    return requestForm<Job>("/api/weibo/posts", body);
+  },
   startPanLogin: (provider: "baidu" | "quark" | "xunlei", accountId?: number) =>
     request<{ id: string; status: string; nickname: string | null }>(`/api/accounts/${provider}/login`, {
       method: "POST",

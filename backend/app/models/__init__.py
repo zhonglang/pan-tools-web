@@ -10,6 +10,7 @@ from app.models.tieba import TiebaAuthor, TiebaPost, TiebaPostViewDay
 from app.models.upload import UploadTask
 from app.models.usage import DailyUsage
 from app.models.user import User
+from app.models.weibo import WeiboAccount
 
 __all__ = [
     "AccountStatDay",
@@ -29,4 +30,5 @@ __all__ = [
     "TiebaPostViewDay",
     "UploadTask",
     "User",
+    "WeiboAccount",
 ]

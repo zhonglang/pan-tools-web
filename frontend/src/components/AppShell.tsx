@@ -10,6 +10,7 @@ const items = [
   { to: "/transfer", label: "转存分享", end: false, icon: "folder" },
   { to: "/library", label: "资源库", end: false, icon: "library" },
   { to: "/tieba", label: "贴吧监控", end: false, icon: "list" },
+  { to: "/weibo", label: "微博", end: false, icon: "list" },
   { to: "/stats", label: "数据概览", end: false, icon: "chart" },
   { to: "/jobs", label: "执行记录", end: false, icon: "list" },
   { to: "/downloads", label: "下载记录", end: false, icon: "download" },

@@ -22,6 +22,8 @@ const itemStatusName: Record<string, string> = {
 function runningName(type: string) {
   if (type === "share") return "正在分享";
   if (type === "sync") return "正在同步";
+  if (type === "tieba_sync") return "正在同步贴吧";
+  if (type === "weibo_post") return "正在发博";
   return "正在转存";
 }
 
@@ -39,7 +41,16 @@ function isOpaqueIdPath(path: string) {
 
 function itemLabel(text: string) {
   try {
-    const data = JSON.parse(text) as { name?: string; path?: string };
+    const data = JSON.parse(text) as {
+      name?: string;
+      path?: string;
+      text?: string;
+      weibo_account_id?: number;
+    };
+    if (typeof data.text === "string" && data.weibo_account_id != null) {
+      const body = data.text.trim() || "分享图片";
+      return body.length > 40 ? `${body.slice(0, 40)}…` : body;
+    }
     const name = typeof data.name === "string" ? data.name.trim() : "";
     const path = typeof data.path === "string" ? data.path : "";
     if (name) {

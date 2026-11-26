@@ -186,11 +186,12 @@ def reclaim_stale(session: Session, now: datetime) -> None:
     cutoff = now - timedelta(minutes=15)
     jobs = session.scalars(
         select(Job).where(
-            Job.type.in_(("transfer", "share", "sync")), Job.status == "running"
+            Job.type.in_(("transfer", "share", "sync", "tieba_sync", "weibo_post")),
+            Job.status == "running",
         )
     ).all()
     for job in jobs:
-        if job.type == "sync":
+        if job.type in ("sync", "tieba_sync", "weibo_post"):
             if _aware(job.updated_at) < cutoff:
                 job.status = "pending"
                 job.updated_at = now
