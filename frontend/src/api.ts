@@ -24,7 +24,6 @@ export type WeiboAccount = {
   screen_name: string;
   avatar_url: string | null;
   status: string;
-  expires_at: string;
   created_at: string;
   updated_at: string;
 };
@@ -289,7 +288,15 @@ export const api = {
   unbindAccount: (accountId: number) =>
     request<{ ok: boolean }>(`/api/accounts/${accountId}`, { method: "DELETE" }),
   weiboAccounts: () => request<WeiboAccount[]>("/api/weibo/accounts"),
-  weiboOAuthStart: () => request<{ authorize_url: string }>("/api/weibo/oauth/start"),
+  weiboStartLogin: (accountId?: number) =>
+    request<{ id: string; status: string; nickname: string | null }>("/api/weibo/login", {
+      method: "POST",
+      body: JSON.stringify({ account_id: accountId ?? null }),
+    }),
+  weiboLoginStatus: (id: string) =>
+    request<{ id: string; status: string; nickname: string | null }>(`/api/weibo/login/${id}`),
+  checkWeiboAccount: (accountId: number) =>
+    request<WeiboAccount>(`/api/weibo/accounts/${accountId}/check`, { method: "POST" }),
   unbindWeiboAccount: (accountId: number) =>
     request<{ ok: boolean }>(`/api/weibo/accounts/${accountId}`, { method: "DELETE" }),
   createWeiboPost: (accountIds: number[], text: string, images: File[]) => {
