@@ -46,9 +46,41 @@ def add_weibo_account(session, user_id: int, uid: str, name: str, status="valid"
 
 
 def test_parse_jsonp():
-    raw = 'STK_1({"retcode":20000000,"data":{"qrid":"abc"}});'
+    raw = 'window.STK_1 && STK_1({"retcode":20000000,"data":{"qrid":"abc"}});'
     payload = weibo_login.parse_jsonp(raw)
     assert payload["data"]["qrid"] == "abc"
+
+
+def test_start_qr_fetches_image_url():
+    calls: list[tuple[str, dict]] = []
+
+    class FakeResponse:
+        def __init__(self, status_code, text="", content=b"", content_type="image/png"):
+            self.status_code = status_code
+            self.text = text
+            self.content = content
+            self.headers = {"content-type": content_type}
+
+    class FakeClient:
+        def get(self, url, **kwargs):
+            calls.append((str(url), kwargs))
+            if "qrcode/image" in str(url):
+                body = (
+                    'window.STK_1 && STK_1({"retcode":20000000,"data":{'
+                    '"qrid":"qr-1","image":"//v2.qr.weibo.cn/inf/gen?x=1"}});'
+                )
+                return FakeResponse(200, text=body)
+            return FakeResponse(200, content=b"\x89PNG" + b"0" * 80)
+
+    started = weibo_login.start_qr(FakeClient())
+    assert started.qrid == "qr-1"
+    assert started.image.startswith(b"\x89PNG")
+    assert any("v2.qr.weibo.cn" in url for url, _ in calls)
+    assert any(
+        kwargs.get("headers", {}).get("User-Agent")
+        == weibo_login.BROWSER_HEADERS["User-Agent"]
+        for _, kwargs in calls
+    )
 
 
 def test_publish_status_text_only(monkeypatch):
