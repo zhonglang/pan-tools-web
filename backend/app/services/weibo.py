@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import json
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
+
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.adapters.weibo import WeiboApiError, publish_status
+from app.adapters.weibo import WeiboApiError, fetch_profile, publish_status
 from app.core.config import get_settings
 from app.core.crypto import decrypt_cookie, encrypt_cookie
 from app.models import Job, JobItem, WeiboAccount
@@ -22,21 +23,6 @@ class WeiboServiceError(Exception):
 
 def _aware(now: datetime) -> datetime:
     return now if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
-
-
-def require_weibo_config() -> tuple[str, str, str, str]:
-    settings = get_settings()
-    if not settings.weibo_app_key or not settings.weibo_app_secret:
-        raise WeiboServiceError("未配置微博开放平台")
-    if not settings.weibo_redirect_uri:
-        raise WeiboServiceError("未配置微博回调地址")
-    rip = settings.weibo_rip or "127.0.0.1"
-    return (
-        settings.weibo_app_key,
-        settings.weibo_app_secret,
-        settings.weibo_redirect_uri,
-        rip,
-    )
 
 
 def list_accounts(session: Session, user_id: int) -> list[WeiboAccount]:
@@ -73,13 +59,11 @@ def upsert_account(
     weibo_uid: str,
     screen_name: str,
     avatar_url: str | None,
-    access_token: str,
-    expires_in: int,
+    cookie: str,
     now: datetime,
 ) -> WeiboAccount:
     moment = _aware(now)
-    expires_at = moment + timedelta(seconds=max(int(expires_in), 60))
-    ciphertext = encrypt_cookie(access_token, get_settings().cookie_fernet_key)
+    ciphertext = encrypt_cookie(cookie, get_settings().cookie_fernet_key)
     existing = session.scalar(
         select(WeiboAccount).where(
             WeiboAccount.user_id == user_id, WeiboAccount.weibo_uid == weibo_uid
@@ -91,8 +75,7 @@ def upsert_account(
             weibo_uid=weibo_uid,
             screen_name=screen_name or weibo_uid,
             avatar_url=avatar_url,
-            access_token_ciphertext=ciphertext,
-            expires_at=expires_at,
+            cookie_ciphertext=ciphertext,
             status="valid",
             created_at=moment,
             updated_at=moment,
@@ -101,8 +84,7 @@ def upsert_account(
     else:
         existing.screen_name = screen_name or existing.screen_name
         existing.avatar_url = avatar_url or existing.avatar_url
-        existing.access_token_ciphertext = ciphertext
-        existing.expires_at = expires_at
+        existing.cookie_ciphertext = ciphertext
         existing.status = "valid"
         existing.updated_at = moment
     session.flush()
@@ -113,6 +95,30 @@ def mark_expired(session: Session, account: WeiboAccount, now: datetime) -> None
     account.status = "expired"
     account.updated_at = _aware(now)
     session.flush()
+
+
+def check_account(
+    session: Session, client, user_id: int, account_id: int, now: datetime
+) -> WeiboAccount:
+    account = get_account(session, user_id, account_id)
+    if account is None:
+        raise WeiboServiceError("账号不存在")
+    moment = _aware(now)
+    cookie = decrypt_cookie(account.cookie_ciphertext, get_settings().cookie_fernet_key)
+    try:
+        profile = fetch_profile(client, cookie)
+        account.screen_name = profile["screen_name"] or account.screen_name
+        if profile.get("avatar_url"):
+            account.avatar_url = profile["avatar_url"]
+        account.status = "valid"
+        account.updated_at = moment
+    except WeiboApiError as error:
+        mark_expired(session, account, moment)
+        if error.expired:
+            raise WeiboServiceError("登录已失效，请重新扫码") from error
+        raise WeiboServiceError(str(error)) from error
+    session.flush()
+    return account
 
 
 def create_post_job(
@@ -137,10 +143,7 @@ def create_post_job(
         if account is None:
             raise WeiboServiceError("账号不存在")
         if account.status != "valid":
-            raise WeiboServiceError(f"「{account.screen_name}」已失效，请重新授权")
-        if _aware(account.expires_at) <= moment:
-            mark_expired(session, account, moment)
-            raise WeiboServiceError(f"「{account.screen_name}」授权已过期，请重新授权")
+            raise WeiboServiceError(f"「{account.screen_name}」已失效，请重新扫码")
         accounts.append(account)
 
     media_rel = ""
@@ -200,7 +203,6 @@ def execute_weibo_post(session: Session, client, job: Job, now: datetime) -> Non
     job.status = "running"
     job.updated_at = moment
     publish(session)
-    _, _, _, rip = require_weibo_config()
     images = _load_images(job.directory or "")
     items = list(
         session.scalars(
@@ -220,19 +222,18 @@ def execute_weibo_post(session: Session, client, job: Job, now: datetime) -> Non
             account = session.get(WeiboAccount, account_id)
             if account is None or account.user_id != job.user_id:
                 raise WeiboServiceError("账号不存在")
-            if account.status != "valid" or _aware(account.expires_at) <= moment:
-                mark_expired(session, account, moment)
-                raise WeiboServiceError("授权已过期，请重新授权")
-            token = decrypt_cookie(
-                account.access_token_ciphertext, get_settings().cookie_fernet_key
+            if account.status != "valid":
+                raise WeiboServiceError("登录已失效，请重新扫码")
+            cookie = decrypt_cookie(
+                account.cookie_ciphertext, get_settings().cookie_fernet_key
             )
-            result = publish_status(client, token, text, rip, images)
+            result = publish_status(client, cookie, text, images)
             item.status = "succeeded"
             item.error = None
             item.result = json.dumps(
                 {
                     "id": str(result.get("idstr") or result.get("id") or ""),
-                    "text": result.get("text"),
+                    "text": result.get("text") or result.get("content") or text,
                     "screen_name": account.screen_name,
                 },
                 ensure_ascii=False,
