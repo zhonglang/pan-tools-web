@@ -84,7 +84,7 @@ def _fetch_image(client: httpx.Client, image_field: str) -> tuple[bytes, str]:
 def start_qr(client: httpx.Client) -> StartedQr:
     response = client.get(
         IMAGE_URL,
-        params={"entry": "weibo", "size": 180, "callback": _callback()},
+        params={"entry": "miniblog", "size": 180, "callback": _callback()},
         headers=BROWSER_HEADERS,
     )
     if response.status_code >= 400:
@@ -116,7 +116,7 @@ def _exchange_alt(client: httpx.Client, alt: str) -> str:
     response = client.get(
         LOGIN_URL,
         params={
-            "entry": "weibo",
+            "entry": "miniblog",
             "returntype": "TEXT",
             "crossdomain": "1",
             "cdult": "3",
@@ -140,17 +140,19 @@ def _exchange_alt(client: httpx.Client, alt: str) -> str:
         for index, raw in enumerate(urls):
             if not isinstance(raw, str) or not raw:
                 continue
-            target = raw
-            if index == 1 and "action=" not in target:
-                target = target + ("&" if "?" in target else "?") + "action=login"
-            hop = client.get(target, headers=BROWSER_HEADERS, follow_redirects=True)
+            params = None
+            if index in (0, 2) or "wbsso/login" in raw:
+                params = {"action": "login", "callback": _callback()}
+            hop = client.get(
+                raw, headers=BROWSER_HEADERS, params=params, follow_redirects=True
+            )
             jar = _cookie_header(hop, jar)
-    mobile = client.get(
-        "https://m.weibo.cn/",
+    home = client.get(
+        "https://weibo.com/",
         headers={**BROWSER_HEADERS, "Cookie": _format_cookie(jar)},
         follow_redirects=True,
     )
-    jar = _cookie_header(mobile, jar)
+    jar = _cookie_header(home, jar)
     cookie = _format_cookie(jar)
     if "SUB=" not in cookie and "SUBP=" not in cookie:
         raise QrLoginFailed("未拿到微博登录 Cookie")
@@ -160,7 +162,7 @@ def _exchange_alt(client: httpx.Client, alt: str) -> str:
 def poll_qr(client: httpx.Client, qrid: str) -> PolledQr:
     response = client.get(
         CHECK_URL,
-        params={"entry": "weibo", "qrid": qrid, "callback": _callback()},
+        params={"entry": "miniblog", "qrid": qrid, "callback": _callback()},
         headers=BROWSER_HEADERS,
     )
     if response.status_code >= 400:

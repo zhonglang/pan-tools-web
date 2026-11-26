@@ -143,17 +143,31 @@ def test_start_qr_fetches_image_url():
 def test_publish_status_text_only(monkeypatch):
     calls = []
 
+    class FakeResponse:
+        def __init__(self, status_code=200, text="", json_data=None, cookies=None):
+            self.status_code = status_code
+            self.text = text
+            self._json = json_data
+            self.cookies = type("C", (), {"jar": cookies or []})()
+
+        def json(self):
+            if self._json is None:
+                raise ValueError("no json")
+            return self._json
+
     class FakeClient:
         def get(self, url, **kwargs):
-            calls.append(("get", url))
-            return httpx.Response(
-                200, json={"ok": 1, "data": {"login": True, "st": "tok", "uid": "1"}}
+            calls.append(("get", str(url)))
+            html = '"uid":"1001","screen_name":"测号","profile_image_url":"https://x/a.jpg"'
+            return FakeResponse(
+                text=html,
+                cookies=[type("K", (), {"name": "XSRF-TOKEN", "value": "tok"})()],
             )
 
         def post(self, url, **kwargs):
-            calls.append(("post", url, kwargs.get("data")))
-            return httpx.Response(
-                200, json={"ok": 1, "data": {"id": "99", "idstr": "99", "text": "hi"}}
+            calls.append(("post", str(url), kwargs.get("data")))
+            return FakeResponse(
+                json_data={"ok": 1, "data": {"id": "99", "idstr": "99", "text": "hi"}}
             )
 
     result = weibo_adapter.publish_status(FakeClient(), "SUB=x", "你好", [])

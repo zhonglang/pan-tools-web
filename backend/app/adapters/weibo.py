@@ -1,12 +1,24 @@
 from __future__ import annotations
 
+import base64
+import json
+import re
 from typing import Any
 
 import httpx
 
-CONFIG_URL = "https://m.weibo.cn/api/config"
-UPDATE_URL = "https://m.weibo.cn/api/statuses/update"
-UPLOAD_PIC_URL = "https://m.weibo.cn/api/statuses/uploadPic"
+HOME_URL = "https://weibo.com/"
+UPDATE_URL = "https://weibo.com/ajax/statuses/update"
+UPLOAD_URL = (
+    "https://picupload.weibo.com/interface/pic_upload.php"
+    "?file=file&data=1&p=1&url=weibo.com&mime=image/jpeg"
+    "&request_type=update&cs=pc"
+)
+DESKTOP_UA = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/120.0.0.0 Safari/537.36"
+)
 
 
 class WeiboApiError(Exception):
@@ -15,77 +27,134 @@ class WeiboApiError(Exception):
         self.expired = expired
 
 
-def _headers(cookie: str) -> dict[str, str]:
-    return {
+def _cookie_map(cookie: str) -> dict[str, str]:
+    rows: dict[str, str] = {}
+    for part in cookie.split(";"):
+        part = part.strip()
+        if "=" not in part:
+            continue
+        name, value = part.split("=", 1)
+        rows[name.strip()] = value
+    return rows
+
+
+def _format_cookie(values: dict[str, str]) -> str:
+    return "; ".join(f"{name}={value}" for name, value in values.items())
+
+
+def _warm(client: httpx.Client, cookie: str) -> tuple[str, str]:
+    jar = _cookie_map(cookie)
+    response = client.get(
+        HOME_URL,
+        headers={
+            "User-Agent": DESKTOP_UA,
+            "Cookie": cookie,
+            "Accept": "text/html,application/xhtml+xml",
+        },
+        follow_redirects=True,
+    )
+    if response.status_code in (401, 403):
+        raise WeiboApiError("登录已失效，请重新扫码", expired=True)
+    for item in response.cookies.jar:
+        jar[item.name] = item.value
+    warmed = _format_cookie(jar)
+    token = jar.get("XSRF-TOKEN") or jar.get("XSRF_TOKEN") or ""
+    return warmed, token
+
+
+def _headers(cookie: str, xsrf: str) -> dict[str, str]:
+    headers = {
+        "User-Agent": DESKTOP_UA,
         "Cookie": cookie,
-        "Referer": "https://m.weibo.cn/",
-        "User-Agent": (
-            "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) "
-            "AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148"
-        ),
+        "Referer": "https://weibo.com/",
+        "Origin": "https://weibo.com",
+        "Accept": "application/json, text/plain, */*",
         "X-Requested-With": "XMLHttpRequest",
     }
+    if xsrf:
+        headers["X-XSRF-TOKEN"] = xsrf
+    return headers
 
 
-def _raise_mobile(payload: Any) -> None:
+def _raise_ajax(payload: Any) -> None:
     if not isinstance(payload, dict):
         raise WeiboApiError("微博接口返回异常")
     if payload.get("ok") == 1 or payload.get("ok") is True:
         return
-    message = str(
-        payload.get("msg")
-        or payload.get("message")
-        or (payload.get("data") or {}).get("msg")
-        or "微博接口错误"
-    )
+    message = str(payload.get("message") or payload.get("msg") or "微博接口错误")
     expired = any(
         key in message
-        for key in ("登录", "未登录", "login", "expired", "过期", "账号异常")
-    ) or payload.get("ok") == -100
+        for key in ("登录", "未登录", "login", "expired", "过期", "账号异常", "先登录")
+    )
     raise WeiboApiError(message[:500], expired=expired)
 
 
-def fetch_config(client: httpx.Client, cookie: str) -> dict[str, Any]:
-    response = client.get(CONFIG_URL, headers=_headers(cookie))
-    if response.status_code in (401, 403):
-        raise WeiboApiError("登录已失效，请重新扫码", expired=True)
-    payload = response.json()
-    _raise_mobile(payload)
-    data = payload.get("data")
-    if not isinstance(data, dict) or not data.get("login"):
-        raise WeiboApiError("登录已失效，请重新扫码", expired=True)
-    return data
-
-
 def fetch_profile(client: httpx.Client, cookie: str) -> dict[str, str]:
-    data = fetch_config(client, cookie)
-    uid = str(data.get("uid") or "")
-    if not uid:
-        raise WeiboApiError("未返回微博 UID")
-    screen_name = str(data.get("screen_name") or data.get("name") or uid)
-    avatar = data.get("profile_image_url") or data.get("avatar_hd") or data.get("avatar")
+    warmed, _ = _warm(client, cookie)
+    response = client.get(
+        HOME_URL,
+        headers={
+            "User-Agent": DESKTOP_UA,
+            "Cookie": warmed,
+            "Accept": "text/html,application/xhtml+xml",
+        },
+        follow_redirects=True,
+    )
+    text = response.text or ""
+    uid_match = re.search(r'"uid"\s*:\s*"?(\d{4,})"?', text)
+    name_match = re.search(r'"screen_name"\s*:\s*"(.*?)"', text)
+    if uid_match is None:
+        raise WeiboApiError("登录已失效，请重新扫码", expired=True)
+    uid = uid_match.group(1)
+    screen_name = name_match.group(1) if name_match else uid
+    avatar_match = re.search(r'"profile_image_url"\s*:\s*"(.*?)"', text)
+    avatar = ""
+    if avatar_match:
+        avatar = avatar_match.group(1).replace("\\/", "/")
     return {
         "uid": uid,
         "screen_name": screen_name,
-        "avatar_url": avatar if isinstance(avatar, str) else "",
+        "avatar_url": avatar,
     }
 
 
 def upload_pic(
-    client: httpx.Client, cookie: str, st: str, image_bytes: bytes, filename: str
+    client: httpx.Client, cookie: str, xsrf: str, image_bytes: bytes, filename: str
 ) -> str:
+    lower = filename.lower()
+    mime = "image/jpeg"
+    if lower.endswith(".png"):
+        mime = "image/png"
+    elif lower.endswith(".gif"):
+        mime = "image/gif"
     response = client.post(
-        UPLOAD_PIC_URL,
-        headers=_headers(cookie),
-        data={"type": "json", "st": st},
-        files={"pic": (filename, image_bytes)},
+        UPLOAD_URL.replace("mime=image/jpeg", f"mime={mime}"),
+        headers=_headers(cookie, xsrf),
+        files={"pic1": (filename or "image.jpg", image_bytes, mime)},
     )
-    payload = response.json()
-    _raise_mobile(payload)
-    data = payload.get("data") or {}
-    pic_id = data.get("pic_id") or data.get("picId") or payload.get("pic_id")
-    if not isinstance(pic_id, str) or not pic_id:
-        raise WeiboApiError("上传图片未返回 pic_id")
+    try:
+        payload = response.json()
+    except Exception as exc:
+        raise WeiboApiError("上传图片失败") from exc
+    raw = ((payload.get("data") or {}) if isinstance(payload, dict) else {}).get("data")
+    decoded: dict[str, Any] = {}
+    if isinstance(raw, str) and raw:
+        try:
+            decoded = json.loads(base64.b64decode(raw).decode("utf-8"))
+        except Exception:
+            decoded = {}
+    pics = decoded.get("pics") if isinstance(decoded, dict) else None
+    if not isinstance(pics, dict):
+        pics = (payload.get("data") or {}).get("pics") if isinstance(payload, dict) else None
+    if not isinstance(pics, dict):
+        raise WeiboApiError("上传图片未返回结果")
+    first = next(iter(pics.values()), None)
+    if not isinstance(first, dict):
+        raise WeiboApiError("上传图片未返回结果")
+    ret = first.get("ret")
+    pic_id = first.get("pid") or first.get("pic_id") or first.get("picId")
+    if ret not in (1, "1") or not isinstance(pic_id, str) or not pic_id:
+        raise WeiboApiError("上传图片失败，请稍后重试或换一张图")
     return pic_id
 
 
@@ -98,23 +167,34 @@ def publish_status(
     body = text.strip()
     if not body and not images:
         raise WeiboApiError("文案和图片不能同时为空")
-    config = fetch_config(client, cookie)
-    st = str(config.get("st") or "")
-    if not st:
+    warmed, xsrf = _warm(client, cookie)
+    if not xsrf:
         raise WeiboApiError("未拿到发博凭证，请重新扫码", expired=True)
+    # 用首页再确认登录态
+    profile = fetch_profile(client, warmed)
+    if not profile.get("uid"):
+        raise WeiboApiError("登录已失效，请重新扫码", expired=True)
     pic_ids: list[str] = []
     for name, raw in images[:9]:
-        pic_ids.append(upload_pic(client, cookie, st, raw, name))
-    data = {
-        "content": body or "分享图片",
-        "st": st,
-    }
+        pic_ids.append(upload_pic(client, warmed, xsrf, raw, name))
+    data = {"content": body or "分享图片", "visible": "0"}
     if pic_ids:
-        data["picId"] = ",".join(pic_ids)
-    response = client.post(UPDATE_URL, headers=_headers(cookie), data=data)
-    payload = response.json()
-    _raise_mobile(payload)
+        data["pic_id"] = ",".join(pic_ids)
+    response = client.post(
+        UPDATE_URL,
+        headers=_headers(warmed, xsrf),
+        data=data,
+    )
+    if response.status_code >= 500:
+        raise WeiboApiError("微博发博服务异常，请稍后重试")
+    try:
+        payload = response.json()
+    except Exception as exc:
+        raise WeiboApiError("微博发博返回异常") from exc
+    _raise_ajax(payload)
     result = payload.get("data")
     if not isinstance(result, dict):
         result = payload
+    if "idstr" not in result and result.get("id") is not None:
+        result = {**result, "idstr": str(result.get("id"))}
     return result
