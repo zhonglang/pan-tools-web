@@ -198,6 +198,47 @@ def _load_images(media_key: str) -> list[tuple[str, bytes]]:
     return rows
 
 
+def retry_failed_post(
+    session: Session, user_id: int, job_id: int, now: datetime
+) -> Job:
+    moment = _aware(now)
+    job = session.get(Job, job_id)
+    if job is None or job.user_id != user_id or job.type != "weibo_post":
+        raise WeiboServiceError("任务不存在")
+    if job.status in {"pending", "running"}:
+        raise WeiboServiceError("任务正在执行，请稍后再试")
+    if job.status not in {"failed", "partial"}:
+        raise WeiboServiceError("仅失败或部分成功的发博任务可重发")
+    items = list(
+        session.scalars(
+            select(JobItem).where(JobItem.job_id == job.id).order_by(JobItem.id)
+        ).all()
+    )
+    failed = [item for item in items if item.status == "failed"]
+    if not failed:
+        raise WeiboServiceError("没有可重发的失败条目")
+    for item in failed:
+        payload = json.loads(item.input_text)
+        account_id = int(payload["weibo_account_id"])
+        account = get_account(session, user_id, account_id)
+        if account is None:
+            raise WeiboServiceError("账号不存在，请重新绑定后再发")
+        if account.status != "valid":
+            raise WeiboServiceError(
+                f"「{account.screen_name or account.weibo_uid}」已失效，请重新扫码后再重发"
+            )
+        item.status = "pending"
+        item.error = None
+        item.result = None
+        item.attempts = int(item.attempts or 0) + 1
+        item.updated_at = moment
+    job.status = "pending"
+    job.error = None
+    job.updated_at = moment
+    session.flush()
+    return job
+
+
 def execute_weibo_post(session: Session, client, job: Job, now: datetime) -> None:
     moment = _aware(now)
     job.status = "running"

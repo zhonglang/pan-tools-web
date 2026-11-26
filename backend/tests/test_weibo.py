@@ -263,6 +263,54 @@ def test_create_post_job_and_execute(client, monkeypatch):
         assert session.get(Job, job_id).status == "succeeded"
 
 
+def test_retry_failed_weibo_post(client, monkeypatch):
+    user_id = register(client, email="retry-weibo@example.com")
+    monkeypatch.setattr(
+        "app.services.weibo.publish_status",
+        lambda client_obj, cookie, text, images: (_ for _ in ()).throw(
+            WeiboApiError("登录已失效，请重新扫码", expired=True)
+        ),
+    )
+    with client.app.state.session_factory() as session:
+        account_id = add_weibo_account(session, user_id, "4004", "重发号")
+    created = client.post(
+        "/api/weibo/posts",
+        data={"text": "重发测试", "account_ids": str(account_id)},
+    )
+    assert created.status_code == 201, created.text
+    job_id = created.json()["id"]
+    with client.app.state.session_factory() as session:
+        job = session.get(Job, job_id)
+        execute_weibo_post(session, client=None, job=job, now=NOW)
+        session.commit()
+        assert session.get(Job, job_id).status == "failed"
+        # 发博失败会把账号标过期；重发前恢复有效
+        account = session.get(WeiboAccount, account_id)
+        account.status = "valid"
+        session.commit()
+
+    monkeypatch.setattr(
+        "app.services.weibo.publish_status",
+        lambda client_obj, cookie, text, images: {
+            "idstr": "1001",
+            "id": 1001,
+            "text": text,
+        },
+    )
+    retried = client.post(f"/api/weibo/posts/{job_id}/retry")
+    assert retried.status_code == 200, retried.text
+    assert retried.json()["status"] == "pending"
+    with client.app.state.session_factory() as session:
+        item = session.scalars(select(JobItem).where(JobItem.job_id == job_id)).one()
+        assert item.status == "pending"
+        assert item.attempts == 1
+        job = session.get(Job, job_id)
+        execute_weibo_post(session, client=None, job=job, now=NOW)
+        session.commit()
+        assert session.get(JobItem, item.id).status == "succeeded"
+        assert session.get(Job, job_id).status == "succeeded"
+
+
 def test_oauth_routes_gone(client):
     register(client)
     assert client.get("/api/weibo/oauth/start").status_code == 404

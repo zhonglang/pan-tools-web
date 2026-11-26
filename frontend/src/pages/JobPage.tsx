@@ -82,10 +82,12 @@ export default function JobPage() {
   const [keyword, setKeyword] = useState("");
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(PAGE_SIZE);
+  const [retrying, setRetrying] = useState(false);
+  const [watchKey, setWatchKey] = useState(0);
 
   useEffect(() => {
     if (!id) return;
-    setJob(null);
+    if (watchKey === 0) setJob(null);
     setError("");
     let timer = 0;
     let stopped = false;
@@ -106,7 +108,7 @@ export default function JobPage() {
       stopped = true;
       window.clearTimeout(timer);
     };
-  }, [id]);
+  }, [id, watchKey]);
 
   const visible = useMemo(() => {
     const query = keyword.trim().toLowerCase();
@@ -124,6 +126,26 @@ export default function JobPage() {
 
   const paged = pageOf(visible, page, pageSize);
   const canExport = job?.type === "share" && (job.status === "succeeded" || job.status === "partial");
+  const canRetryWeibo =
+    job?.type === "weibo_post" &&
+    (job.status === "failed" || job.status === "partial") &&
+    (job.items ?? []).some((item) => item.status === "failed");
+
+  async function retryWeibo() {
+    if (!job || retrying) return;
+    setRetrying(true);
+    setError("");
+    try {
+      const next = await api.retryWeiboPost(job.id);
+      setJob(next);
+      setWatchKey((value) => value + 1);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "重发失败");
+    } finally {
+      setRetrying(false);
+    }
+  }
+
   const statusOptions = [
     { value: "pending", label: "等待执行" },
     { value: "running", label: runningName(job?.type ?? "transfer") },
@@ -168,11 +190,23 @@ export default function JobPage() {
           aria-label="按内容筛选"
           onChange={(event) => setKeyword(event.target.value)}
         />
-        {canExport ? (
-          <a href={`/api/jobs/${job.id}/export`} className="btn btn-primary ml-auto">
-            导出 Excel
-          </a>
-        ) : null}
+        <div className="ml-auto flex flex-wrap gap-2">
+          {canRetryWeibo ? (
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={retrying}
+              onClick={() => void retryWeibo()}
+            >
+              {retrying ? "正在重发" : "重发失败项"}
+            </button>
+          ) : null}
+          {canExport ? (
+            <a href={`/api/jobs/${job.id}/export`} className="btn btn-primary">
+              导出 Excel
+            </a>
+          ) : null}
+        </div>
       </div>
       <div className="overflow-hidden rounded-2xl border border-line bg-white">
         <div className="overflow-x-auto">

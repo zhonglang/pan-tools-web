@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import { api, type JobSummary } from "../api";
 import ClearableSelect from "../components/ClearableSelect";
 import PageHeader from "../components/PageHeader";
@@ -61,6 +61,7 @@ function statusClass(status: string) {
 }
 
 export default function JobsPage() {
+  const navigate = useNavigate();
   const [jobs, setJobs] = useState<JobSummary[]>([]);
   const [error, setError] = useState("");
   const [typeFilter, setTypeFilter] = useState<string | null>(null);
@@ -69,6 +70,8 @@ export default function JobsPage() {
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(PAGE_SIZE);
   const [loaded, setLoaded] = useState(false);
+  const [retryingId, setRetryingId] = useState<number | null>(null);
+  const [watchKey, setWatchKey] = useState(0);
 
   useEffect(() => {
     let stopped = false;
@@ -93,7 +96,22 @@ export default function JobsPage() {
       stopped = true;
       window.clearTimeout(timer);
     };
-  }, []);
+  }, [watchKey]);
+
+  async function retryWeibo(job: JobSummary) {
+    if (retryingId != null) return;
+    setRetryingId(job.id);
+    setError("");
+    try {
+      await api.retryWeiboPost(job.id);
+      setWatchKey((value) => value + 1);
+      navigate(`/jobs/${job.id}`);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "重发失败");
+    } finally {
+      setRetryingId(null);
+    }
+  }
 
   const visible = useMemo(() => {
     const query = keyword.trim().toLowerCase();
@@ -203,6 +221,18 @@ export default function JobsPage() {
                     <Link to={`/jobs/${job.id}`} className="font-medium text-primary-dark hover:underline">
                       详情
                     </Link>
+                    {job.type === "weibo_post" &&
+                    (job.status === "failed" || job.status === "partial") &&
+                    job.failed > 0 ? (
+                      <button
+                        type="button"
+                        className="ml-3 font-medium text-primary-dark hover:underline disabled:opacity-50"
+                        disabled={retryingId === job.id}
+                        onClick={() => void retryWeibo(job)}
+                      >
+                        {retryingId === job.id ? "重发中" : "重发"}
+                      </button>
+                    ) : null}
                     {job.type === "share" && (job.status === "succeeded" || job.status === "partial") ? (
                       <a href={`/api/jobs/${job.id}/export`} className="ml-3 font-medium text-primary-dark hover:underline">
                         导出 Excel

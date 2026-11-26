@@ -306,6 +306,8 @@ export const api = {
     for (const file of images) body.append("images", file);
     return requestForm<Job>("/api/weibo/posts", body);
   },
+  retryWeiboPost: (jobId: number | string) =>
+    request<Job>(`/api/weibo/posts/${jobId}/retry`, { method: "POST" }),
   startPanLogin: (provider: "baidu" | "quark" | "xunlei", accountId?: number) =>
     request<{ id: string; status: string; nickname: string | null }>(`/api/accounts/${provider}/login`, {
       method: "POST",

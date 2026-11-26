@@ -23,6 +23,7 @@ from app.services.weibo import (
     delete_account,
     get_account,
     list_accounts,
+    retry_failed_post,
     upsert_account,
 )
 
@@ -195,6 +196,25 @@ def unbind_account(
         session.rollback()
         raise HTTPException(status_code=404, detail=str(error)) from error
     return OkOut(ok=True)
+
+
+@router.post("/posts/{job_id}/retry", response_model=JobOut)
+def retry_post(
+    job_id: int,
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_db),
+    now: datetime = Depends(now_utc),
+):
+    _paid(user)
+    try:
+        job = retry_failed_post(session, user.id, job_id, now)
+        session.commit()
+    except WeiboServiceError as error:
+        session.rollback()
+        detail = str(error)
+        code = 404 if detail == "任务不存在" else 422
+        raise HTTPException(status_code=code, detail=detail) from error
+    return to_job(job, items_for(session, job.id))
 
 
 @router.post("/posts", response_model=JobOut, status_code=201)
