@@ -3,7 +3,7 @@ import re
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
-from app.core.deps import get_current_user, get_db
+from app.core.deps import get_current_user, get_db, now_utc
 from app.crud.accounts import get_for_user
 from app.models import ShareSetting, User
 from app.schemas import SharePasswordsIn, SharePasswordsOut
@@ -18,16 +18,26 @@ from app.schemas.linked_rename import (
     LinkedRenameMemberIn,
     LinkedRenameMemberOut,
 )
+from app.schemas.weibo_manju import WeiboManjuPromptIn, WeiboManjuPromptOut
 from app.services.library_sync import (
     SyncSourceDraft,
     list_sync_sources,
     replace_sync_sources,
 )
 from app.services.linked_rename import MemberDraft, list_members, replace_members
+from app.services.membership import can_use_paid_features
 from app.services.transfers import normalize_directory
+from app.services.weibo import WeiboServiceError
+from app.services.weibo_manju import get_prompt, set_prompt
 
 router = APIRouter()
 _CODE = re.compile(r"^[0-9A-Za-z]{4}$")
+PAID_ONLY = "该功能仅对付费会员开放"
+
+
+def _paid(user: User) -> None:
+    if not can_use_paid_features(user, now_utc()):
+        raise HTTPException(status_code=403, detail=PAID_ONLY)
 
 
 def clean_code(value: str | None) -> str | None:
@@ -206,6 +216,29 @@ def _validate_linked_members(
                 )
             )
     return drafts
+
+
+@router.get("/api/settings/weibo-manju-prompt", response_model=WeiboManjuPromptOut)
+def read_weibo_manju_prompt(
+    user: User = Depends(get_current_user), session: Session = Depends(get_db)
+):
+    _paid(user)
+    return WeiboManjuPromptOut(prompt=get_prompt(session))
+
+
+@router.put("/api/settings/weibo-manju-prompt", response_model=WeiboManjuPromptOut)
+def save_weibo_manju_prompt(
+    body: WeiboManjuPromptIn,
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_db),
+):
+    _paid(user)
+    try:
+        prompt = set_prompt(session, body.prompt)
+    except WeiboServiceError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    session.commit()
+    return WeiboManjuPromptOut(prompt=prompt)
 
 
 @router.get("/api/settings/linked-rename", response_model=LinkedRenameConfigOut)

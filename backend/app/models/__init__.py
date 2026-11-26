@@ -1,4 +1,5 @@
 from app.models.account import PanAccount
+from app.models.app_setting import AppSetting
 from app.models.download import DownloadTask
 from app.models.job import Job, JobItem
 from app.models.library import LibraryItem
@@ -11,9 +12,11 @@ from app.models.upload import UploadTask
 from app.models.usage import DailyUsage
 from app.models.user import User
 from app.models.weibo import WeiboAccount
+from app.models.weibo_manju import WeiboManjuRun
 
 __all__ = [
     "AccountStatDay",
+    "AppSetting",
     "DailyUsage",
     "DownloadTask",
     "Job",
@@ -31,4 +34,5 @@ __all__ = [
     "UploadTask",
     "User",
     "WeiboAccount",
+    "WeiboManjuRun",
 ]

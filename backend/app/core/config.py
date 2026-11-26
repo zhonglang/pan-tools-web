@@ -15,6 +15,10 @@ class Settings(BaseSettings):
     auto_create_tables: bool = False
     cookie_fernet_key: str
     upload_max_bytes: int = 4 * 1024**3
+    doubao_api_key: str = ""
+    doubao_base_url: str = "https://ark.cn-beijing.volces.com/api/v3"
+    doubao_model: str = ""
+    weibo_manju_image_root: str = ""
 
 
 @lru_cache
