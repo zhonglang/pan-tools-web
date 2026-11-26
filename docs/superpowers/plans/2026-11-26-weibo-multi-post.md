@@ -1,5 +1,7 @@
 # 微博多账号发博 Implementation Plan
 
+> **已取代：** 见 `2026-11-26-weibo-qr-cookie.md`（扫码 Cookie 方案）。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** 付费用户可通过 OAuth2 绑定多个微博账号，并用同一文案/图片批量发博，结果进入执行记录。
