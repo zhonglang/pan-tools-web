@@ -17,8 +17,7 @@ class WeiboAccount(Base):
     weibo_uid: Mapped[str] = mapped_column(String(64))
     screen_name: Mapped[str] = mapped_column(String(256), default="")
     avatar_url: Mapped[str | None] = mapped_column(String(1024), nullable=True)
-    access_token_ciphertext: Mapped[str] = mapped_column(Text)
-    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    cookie_ciphertext: Mapped[str] = mapped_column(Text)
     status: Mapped[str] = mapped_column(String(16), default="valid")
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)

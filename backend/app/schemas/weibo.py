@@ -11,13 +11,18 @@ class WeiboAccountOut(BaseModel):
     screen_name: str
     avatar_url: str | None
     status: str
-    expires_at: datetime
     created_at: datetime
     updated_at: datetime
 
 
-class WeiboOAuthStartOut(BaseModel):
-    authorize_url: str
+class WeiboLoginStartIn(BaseModel):
+    account_id: int | None = None
+
+
+class WeiboLoginOut(BaseModel):
+    id: str
+    status: str
+    nickname: str | None = None
 
 
 class OkOut(BaseModel):

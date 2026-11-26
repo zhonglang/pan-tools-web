@@ -15,11 +15,6 @@ class Settings(BaseSettings):
     auto_create_tables: bool = False
     cookie_fernet_key: str
     upload_max_bytes: int = 4 * 1024**3
-    weibo_app_key: str = ""
-    weibo_app_secret: str = ""
-    weibo_redirect_uri: str = ""
-    weibo_rip: str = ""
-    weibo_frontend_base: str = ""
 
 
 @lru_cache
