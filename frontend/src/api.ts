@@ -308,6 +308,31 @@ export const api = {
   },
   retryWeiboPost: (jobId: number | string) =>
     request<Job>(`/api/weibo/posts/${jobId}/retry`, { method: "POST" }),
+  weiboManjuPrompt: () => request<{ prompt: string }>("/api/settings/weibo-manju-prompt"),
+  saveWeiboManjuPrompt: (prompt: string) =>
+    request<{ prompt: string }>("/api/settings/weibo-manju-prompt", {
+      method: "PUT",
+      body: JSON.stringify({ prompt }),
+    }),
+  generateWeiboManju: (title: string, accountCount: number) =>
+    request<{ weibo_texts: string[]; tieba: { title: string; body: string } }>(
+      "/api/weibo/manju/generate",
+      {
+        method: "POST",
+        body: JSON.stringify({ title, account_count: accountCount }),
+      },
+    ),
+  createWeiboManjuPost: (payload: {
+    title: string;
+    code?: string;
+    account_ids: number[];
+    weibo_texts?: string[];
+    tieba?: { title: string; body: string };
+  }) =>
+    request<Job>("/api/weibo/manju/posts", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   startPanLogin: (provider: "baidu" | "quark" | "xunlei", accountId?: number) =>
     request<{ id: string; status: string; nickname: string | null }>(`/api/accounts/${provider}/login`, {
       method: "POST",

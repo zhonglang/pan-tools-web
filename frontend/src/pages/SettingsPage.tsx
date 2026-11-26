@@ -95,12 +95,13 @@ function pathLabelFor(source: DraftSource, account: PanAccount | undefined) {
   );
 }
 
-type SettingsTab = "passwords" | "sync" | "linked";
+type SettingsTab = "passwords" | "sync" | "linked" | "manju";
 
 const tabs: { id: SettingsTab; label: string }[] = [
   { id: "passwords", label: "默认提取码" },
   { id: "sync", label: "资源库同步" },
   { id: "linked", label: "关联重命名" },
+  { id: "manju", label: "漫剧提示词" },
 ];
 
 export default function SettingsPage() {
@@ -117,6 +118,9 @@ export default function SettingsPage() {
   const [saved, setSaved] = useState("");
   const [syncSaved, setSyncSaved] = useState("");
   const [linkedSaved, setLinkedSaved] = useState("");
+  const [manjuPrompt, setManjuPrompt] = useState("");
+  const [manjuSaved, setManjuSaved] = useState("");
+  const [manjuPending, setManjuPending] = useState(false);
   const [pending, setPending] = useState(false);
   const [syncPending, setSyncPending] = useState(false);
   const [linkedPending, setLinkedPending] = useState(false);
@@ -139,8 +143,14 @@ export default function SettingsPage() {
   );
 
   useEffect(() => {
-    Promise.all([api.sharePasswords(), api.accounts(), api.librarySyncSources(), api.linkedRenameConfig()])
-      .then(([passwords, accountRows, syncRows, linked]) => {
+    Promise.all([
+      api.sharePasswords(),
+      api.accounts(),
+      api.librarySyncSources(),
+      api.linkedRenameConfig(),
+      api.weiboManjuPrompt().catch(() => ({ prompt: "" })),
+    ])
+      .then(([passwords, accountRows, syncRows, linked, manju]) => {
         setBaiduPassword(passwords.baidu_password ?? "");
         setQuarkPassword(passwords.quark_password ?? "");
         setXunleiPassword(passwords.xunlei_password ?? "");
@@ -149,6 +159,7 @@ export default function SettingsPage() {
         const groups = linked.members.length ? membersToGroups(linked.members) : [];
         setLinkedGroups(groups);
         setCollapsedGroups(new Set(groups.map((_, index) => index)));
+        setManjuPrompt(manju.prompt ?? "");
       })
       .catch((caught: Error) => setError(caught.message))
       .finally(() => setLoading(false));
@@ -194,6 +205,23 @@ export default function SettingsPage() {
       setError(caught instanceof Error ? caught.message : "保存失败");
     } finally {
       setSyncPending(false);
+    }
+  }
+
+  async function submitManjuPrompt() {
+    setManjuPending(true);
+    setError("");
+    setManjuSaved("");
+    try {
+      const cleaned = manjuPrompt.trim();
+      if (!cleaned) throw new Error("提示词不能为空");
+      const row = await api.saveWeiboManjuPrompt(cleaned);
+      setManjuPrompt(row.prompt);
+      setManjuSaved("漫剧提示词已保存");
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "保存失败");
+    } finally {
+      setManjuPending(false);
     }
   }
 
@@ -368,7 +396,7 @@ export default function SettingsPage() {
 
   return (
     <div className="mx-auto max-w-xl">
-      <PageHeader title="系统配置" description="按分类设置默认提取码、资源库同步目录和关联重命名。" />
+      <PageHeader title="系统配置" description="按分类设置默认提取码、资源库同步、关联重命名和漫剧提示词。" />
       <div className="mb-5 flex flex-wrap gap-1 rounded-2xl border border-line bg-white p-1" role="tablist" aria-label="配置分类">
         {tabs.map((item) => (
           <button
@@ -376,7 +404,7 @@ export default function SettingsPage() {
             type="button"
             role="tab"
             aria-selected={tab === item.id}
-            className={`h-9 flex-1 rounded-xl px-3 text-sm font-medium ${
+            className={`h-9 min-w-[5.5rem] flex-1 rounded-xl px-3 text-sm font-medium ${
               tab === item.id ? "bg-ink text-white" : "text-ink/60 hover:bg-muted hover:text-ink"
             }`}
             onClick={() => switchTab(item.id)}
@@ -472,6 +500,36 @@ export default function SettingsPage() {
               <p className="text-sm text-[#667085]">请先绑定并登录网盘账号。</p>
             ) : null}
           </div>
+        </section>
+      ) : null}
+
+      {tab === "manju" ? (
+        <section>
+          <p className="mb-3 text-sm text-[#667085]">
+            微博页「漫剧发博」调用豆包时使用的系统提示词。空库时使用内置默认文案；保存后全局生效。
+          </p>
+          {manjuSaved ? <p className="mb-4 text-sm text-[#067647]">{manjuSaved}</p> : null}
+          <form
+            className="space-y-4 rounded-2xl border border-line bg-white p-5"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void submitManjuPrompt();
+            }}
+          >
+            <label className="block text-sm">
+              <span className="font-medium text-ink">漫剧文案提示词</span>
+              <textarea
+                className="mt-2 min-h-64 w-full rounded-xl border border-line bg-white px-3 py-2 text-sm leading-6"
+                value={manjuPrompt}
+                disabled={loading}
+                aria-label="漫剧文案提示词"
+                onChange={(event) => setManjuPrompt(event.target.value)}
+              />
+            </label>
+            <button type="submit" className="btn btn-primary disabled:opacity-50" disabled={manjuPending || loading}>
+              {manjuPending ? "正在保存" : "保存提示词"}
+            </button>
+          </form>
         </section>
       ) : null}
 
