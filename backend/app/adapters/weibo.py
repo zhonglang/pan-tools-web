@@ -11,8 +11,7 @@ HOME_URL = "https://weibo.com/"
 UPDATE_URL = "https://weibo.com/ajax/statuses/update"
 UPLOAD_URL = (
     "https://picupload.weibo.com/interface/pic_upload.php"
-    "?file=file&data=1&p=1&url=weibo.com&mime=image/jpeg"
-    "&request_type=update&cs=pc"
+    "?ori=1&data=base64&url=0&markpos=1&logo=&nick=0&marks=1&app=miniblog"
 )
 DESKTOP_UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -118,24 +117,42 @@ def fetch_profile(client: httpx.Client, cookie: str) -> dict[str, str]:
     }
 
 
+def _parse_json_payload(text: str) -> dict[str, Any]:
+    start = text.find("{")
+    if start < 0:
+        raise WeiboApiError("微博接口返回异常")
+    payload = json.loads(text[start:])
+    if not isinstance(payload, dict):
+        raise WeiboApiError("微博接口返回异常")
+    return payload
+
+
 def upload_pic(
     client: httpx.Client, cookie: str, xsrf: str, image_bytes: bytes, filename: str
 ) -> str:
-    lower = filename.lower()
+    if not image_bytes:
+        raise WeiboApiError("图片内容为空")
+    lower = (filename or "").lower()
     mime = "image/jpeg"
     if lower.endswith(".png"):
         mime = "image/png"
     elif lower.endswith(".gif"):
         mime = "image/gif"
+    # multipart/pic1 在当前账号下常返回 ret=-8；base64 接口稳定
     response = client.post(
-        UPLOAD_URL.replace("mime=image/jpeg", f"mime={mime}"),
+        f"{UPLOAD_URL}&mime={mime.replace('/', '%2F')}",
         headers=_headers(cookie, xsrf),
-        files={"pic1": (filename or "image.jpg", image_bytes, mime)},
+        data={"b64_data": base64.b64encode(image_bytes).decode("ascii")},
     )
     try:
-        payload = response.json()
+        payload = _parse_json_payload(response.text)
+    except WeiboApiError:
+        raise
     except Exception as exc:
         raise WeiboApiError("上传图片失败") from exc
+    if payload.get("code") not in (None, "A00006", "A20001", 100000, "100000"):
+        # A00006 成功；其余继续尝试从 pics 解析
+        pass
     raw = ((payload.get("data") or {}) if isinstance(payload, dict) else {}).get("data")
     decoded: dict[str, Any] = {}
     if isinstance(raw, str) and raw:

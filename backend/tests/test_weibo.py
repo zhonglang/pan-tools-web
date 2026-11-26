@@ -1,3 +1,4 @@
+import json
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -167,12 +168,38 @@ def test_publish_status_text_only(monkeypatch):
         def post(self, url, **kwargs):
             calls.append(("post", str(url), kwargs.get("data")))
             return FakeResponse(
-                json_data={"ok": 1, "data": {"id": "99", "idstr": "99", "text": "hi"}}
+                text='{"ok":1,"data":{"id":"99","idstr":"99","text":"hi"}}',
+                json_data={"ok": 1, "data": {"id": "99", "idstr": "99", "text": "hi"}},
             )
 
     result = weibo_adapter.publish_status(FakeClient(), "SUB=x", "你好", [])
     assert result["idstr"] == "99"
     assert any(c[0] == "post" and "statuses/update" in c[1] for c in calls)
+
+
+def test_upload_pic_uses_base64():
+    class FakeResponse:
+        def __init__(self, text):
+            self.status_code = 200
+            self.text = text
+            self.cookies = type("C", (), {"jar": []})()
+
+    class FakeClient:
+        def post(self, url, **kwargs):
+            assert "data=base64" in str(url)
+            assert "b64_data" in (kwargs.get("data") or {})
+            body = {
+                "code": "A00006",
+                "data": {
+                    "pics": {
+                        "pic_1": {"ret": 1, "pid": "pid-abc", "name": "pic_1"},
+                    }
+                },
+            }
+            return FakeResponse(json.dumps(body))
+
+    pid = weibo_adapter.upload_pic(FakeClient(), "SUB=x", "tok", b"\x89PNG", "a.png")
+    assert pid == "pid-abc"
 
 
 def test_free_user_cannot_list_weibo_accounts(client):
