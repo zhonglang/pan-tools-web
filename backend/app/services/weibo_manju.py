@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from sqlalchemy.orm import Session
 
+from app.adapters import doubao as doubao_adapter
+from app.core.config import get_settings
 from app.models import AppSetting
 from app.services.weibo import WeiboServiceError
 
@@ -44,3 +46,47 @@ def set_prompt(session: Session, prompt: str) -> str:
         row.value = cleaned
     session.flush()
     return cleaned
+
+
+def require_doubao_config() -> tuple[str, str, str]:
+    settings = get_settings()
+    if not settings.doubao_api_key or not settings.doubao_model:
+        raise WeiboServiceError("未配置豆包大模型（DOUBAO_API_KEY / DOUBAO_MODEL）")
+    base = (settings.doubao_base_url or "").rstrip("/") or (
+        "https://ark.cn-beijing.volces.com/api/v3"
+    )
+    return settings.doubao_api_key, base, settings.doubao_model
+
+
+def generate_copy(
+    session: Session, client, title: str, account_count: int
+) -> dict:
+    body = (title or "").strip()
+    if not body:
+        raise WeiboServiceError("请填写漫剧更新标题")
+    count = int(account_count)
+    if count < 1:
+        raise WeiboServiceError("账号数量至少为 1")
+    api_key, base_url, model = require_doubao_config()
+    system = get_prompt(session)
+    user = (
+        f"漫剧更新标题：{body}\n"
+        f"请产出 {count} 条微博文案（weibo 数组长度必须为 {count}）"
+        "以及 1 组贴吧标题与正文，并严格按 system 中的 JSON 格式输出。"
+    )
+    try:
+        raw = doubao_adapter.chat(
+            client,
+            api_key=api_key,
+            base_url=base_url,
+            model=model,
+            system=system,
+            user=user,
+        )
+        parsed = doubao_adapter.parse_manju_payload(raw, expect_n=count)
+    except doubao_adapter.DoubaoError as error:
+        raise WeiboServiceError(str(error)) from error
+    return {
+        "weibo_texts": parsed["weibo"],
+        "tieba": parsed["tieba"],
+    }
