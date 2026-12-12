@@ -21,7 +21,7 @@ def register(client, email="stats@example.com", plan="paid"):
         user = session.scalars(select(User).where(User.email == email)).one()
         if plan == "paid":
             user.plan = "paid"
-            user.plan_expires_at = NOW + timedelta(days=30)
+            user.plan_expires_at = NOW + timedelta(days=3650)
         account = PanAccount(
             user_id=user.id,
             provider="baidu",
@@ -332,7 +332,8 @@ def test_range_summary_uses_account_stat_days(client):
     assert by_kind["total"][0] == 10
     assert by_kind["total"][8] == 22
     assert by_kind["total"][9] == 25
-    assert by_kind["delta"][9] == 3
+    # delta comes from per-link snapshots; AccountStatDay-only fixtures yield None
+    assert by_kind["delta"][9] is None
 
 
 def test_range_summary_missing_day_is_none(client):
@@ -353,6 +354,76 @@ def test_range_summary_missing_day_is_none(client):
     response = client.get("/api/stats", params={"start": "2026-09-01", "end": "2026-09-10"})
     assert response.status_code == 200
     assert response.json()["transfers"]["value"] is None
+
+
+def test_range_summary_falls_back_to_nearest_baseline_day(client):
+    """开始日缺日表时，用 end 之前最近可用日作基线（如「今天」缺昨天）。"""
+    user_id, account_id = register(client, email="fallback-day@example.com")
+    day21 = datetime(2026, 9, 21, 15, 0, tzinfo=timezone.utc)  # 上海 23:00
+    day24 = datetime(2026, 9, 24, 4, 0, tzinfo=timezone.utc)  # 上海 12:00
+    with client.app.state.session_factory() as session:
+        share = ShareLink(
+            user_id=user_id,
+            account_id=account_id,
+            baidu_share_id="fb1",
+            name="回退基线",
+            path="/回退",
+            url="https://pan.baidu.com/s/1fallback",
+            status="active",
+            transfer_count=15,
+            view_count=50,
+            download_count=4,
+            created_at=datetime(2026, 9, 1, 4, 0, tzinfo=timezone.utc),
+        )
+        session.add(share)
+        session.flush()
+        session.add_all(
+            [
+                AccountStatDay(
+                    account_id=account_id,
+                    stat_date=date(2026, 9, 21),
+                    transfer_total=10,
+                    view_total=40,
+                    download_total=2,
+                    link_total=1,
+                    updated_at=day21,
+                ),
+                AccountStatDay(
+                    account_id=account_id,
+                    stat_date=date(2026, 9, 24),
+                    transfer_total=15,
+                    view_total=50,
+                    download_total=4,
+                    link_total=1,
+                    updated_at=day24,
+                ),
+                ShareStatSnapshot(
+                    share_link_id=share.id,
+                    account_id=account_id,
+                    transfer_count=10,
+                    view_count=40,
+                    download_count=2,
+                    taken_at=day21,
+                ),
+                ShareStatSnapshot(
+                    share_link_id=share.id,
+                    account_id=account_id,
+                    transfer_count=15,
+                    view_count=50,
+                    download_count=4,
+                    taken_at=day24,
+                ),
+            ]
+        )
+        session.commit()
+        account = session.get(PanAccount, account_id)
+        # 模拟「今天」：开始日 9/23 缺失，结束日 9/24
+        start, end = date_bounds("2026-09-23", "2026-09-24", day24)
+        result = query_stats(session, [account], day24, "range", 1, start, end)
+
+    assert result["summary"]["views"]["value"] == 10  # 50-40，基线回退到 9/21
+    assert result["summary"]["downloads"]["value"] == 2  # 4-2
+    assert result["summary"]["transfers"]["value"] == 5  # 15-10
 
 
 def test_range_summary_skips_accounts_missing_day_rows(client):
@@ -738,9 +809,131 @@ def test_transfer_series_uses_account_stat_days(client):
     ]
     by_kind = {line["kind"]: line["values"] for line in result["series"]["lines"]}
     assert by_kind["total"] == [None, None, None, None, None, 1, 2, 6]
-    assert by_kind["delta"] == [None, None, None, None, None, None, 1, 4]
+    # delta no longer uses AccountStatDay ring ratios
+    assert by_kind["delta"] == [None, None, None, None, None, None, None, None]
     assert history["series"]["dates"] == []
     assert history["series"]["lines"] == []
+
+
+def test_transfer_series_delta_ignores_reappeared_link_stock(client):
+    """Old links missing a day then reappearing must not dump full cumulative into delta."""
+    user_id, account_id = register(client, email="reappear@example.com")
+    day20 = datetime(2026, 9, 20, 15, 0, tzinfo=timezone.utc)  # 上海 23:00
+    day21 = datetime(2026, 9, 21, 15, 0, tzinfo=timezone.utc)
+    day22 = datetime(2026, 9, 22, 3, 0, tzinfo=timezone.utc)  # 上海 11:00
+    with client.app.state.session_factory() as session:
+        stable = ShareLink(
+            user_id=user_id,
+            account_id=account_id,
+            baidu_share_id="stable",
+            name="常驻",
+            path="/常驻",
+            url="https://pan.baidu.com/s/1stable",
+            status="active",
+            transfer_count=15,
+            created_at=day20 - timedelta(days=5),
+        )
+        ghost = ShareLink(
+            user_id=user_id,
+            account_id=account_id,
+            baidu_share_id="ghost",
+            name="重入",
+            path="/重入",
+            url="https://pan.baidu.com/s/1ghost",
+            status="active",
+            transfer_count=100,
+            created_at=day20 - timedelta(days=30),
+        )
+        session.add_all([stable, ghost])
+        session.flush()
+        session.add_all(
+            [
+                ShareStatSnapshot(
+                    share_link_id=stable.id,
+                    account_id=account_id,
+                    transfer_count=10,
+                    view_count=0,
+                    download_count=0,
+                    taken_at=day20,
+                ),
+                ShareStatSnapshot(
+                    share_link_id=ghost.id,
+                    account_id=account_id,
+                    transfer_count=100,
+                    view_count=0,
+                    download_count=0,
+                    taken_at=day20,
+                ),
+                # day21: ghost missing from snapshots (dropped from Baidu list)
+                ShareStatSnapshot(
+                    share_link_id=stable.id,
+                    account_id=account_id,
+                    transfer_count=12,
+                    view_count=0,
+                    download_count=0,
+                    taken_at=day21,
+                ),
+                # day22: ghost reappears with same cumulative 100; stable 12→15
+                ShareStatSnapshot(
+                    share_link_id=stable.id,
+                    account_id=account_id,
+                    transfer_count=15,
+                    view_count=0,
+                    download_count=0,
+                    taken_at=day22,
+                ),
+                ShareStatSnapshot(
+                    share_link_id=ghost.id,
+                    account_id=account_id,
+                    transfer_count=100,
+                    view_count=0,
+                    download_count=0,
+                    taken_at=day22,
+                ),
+                AccountStatDay(
+                    account_id=account_id,
+                    stat_date=date(2026, 9, 20),
+                    transfer_total=110,
+                    view_total=0,
+                    download_total=0,
+                    link_total=2,
+                    updated_at=day20,
+                ),
+                AccountStatDay(
+                    account_id=account_id,
+                    stat_date=date(2026, 9, 21),
+                    transfer_total=12,
+                    view_total=0,
+                    download_total=0,
+                    link_total=1,
+                    updated_at=day21,
+                ),
+                AccountStatDay(
+                    account_id=account_id,
+                    stat_date=date(2026, 9, 22),
+                    transfer_total=115,
+                    view_total=0,
+                    download_total=0,
+                    link_total=2,
+                    updated_at=day22,
+                ),
+            ]
+        )
+        session.commit()
+        account = session.get(PanAccount, account_id)
+        start, end = date_bounds("2026-09-21", "2026-09-22", NOW)
+        result = query_stats(session, [account], NOW, "range", 1, start, end)
+
+    by_kind = {line["kind"]: line["values"] for line in result["series"]["lines"]}
+    assert result["series"]["dates"] == ["2026-09-21", "2026-09-22"]
+    # 21: stable 10→12 = 2; ghost absent → not counted as new
+    assert by_kind["delta"][0] == 2
+    # 22: stable 12→15 = 3; ghost reappears at 100 without day21 snapshot → ignored
+    assert by_kind["delta"][1] == 3
+    # account_stat_days ring ratio would have been 115-12=103
+    assert by_kind["total"] == [12, 115]
+    # card uses start_day→end_day (21→22), same as the last series delta
+    assert result["summary"]["transfers"]["value"] == 3
 
 
 def test_daily_sync_skips_quark_and_xunlei(client):

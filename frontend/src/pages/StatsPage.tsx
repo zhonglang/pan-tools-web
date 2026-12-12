@@ -366,7 +366,82 @@ export default function StatsPage({ user }: { user: User }) {
             ? "浏览量、下载量、转存量为结束日快照；转存增量为结束日减去开始日。周期内新建的链接，转存增量等于转存量。"
             : "按当前账号，比较各分享当前的浏览、下载和转存累计。"}
         </p>
-        <div className="max-h-[32rem] overflow-auto">
+        {/* Mobile cards */}
+        <div className="divide-y divide-line border-t border-line md:hidden">
+          {loading ? (
+            <p className="px-4 py-10 text-center text-sm text-ink/45">正在加载…</p>
+          ) : accountsLoaded && accounts.length === 0 ? (
+            <p className="px-4 py-10 text-center text-sm text-ink/45">还没有网盘账号。</p>
+          ) : stats && accounts.length > 0 && stats.rows.length === 0 ? (
+            <p className="px-4 py-10 text-center text-sm text-ink/45">
+              {nameQuery ? "没有匹配的分享。" : "还没有可统计的分享。"}
+            </p>
+          ) : (
+            stats?.rows.map((row, index) => (
+              <div key={row.url} className="space-y-2.5 p-4">
+                <div className="flex items-start gap-2.5">
+                  <input
+                    type="checkbox"
+                    aria-label={`选择 ${row.name || row.url}`}
+                    checked={selected.has(row.url)}
+                    onChange={() => toggleUrl(row.url)}
+                    className="mt-1 h-4 w-4 shrink-0 rounded accent-primary"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2">
+                      <span className="inline-flex h-5 min-w-5 items-center justify-center rounded-md bg-muted px-1.5 text-[11px] font-bold text-ink/70 tabular-nums">
+                        #{(stats.page - 1) * stats.page_size + index + 1}
+                      </span>
+                      <p className="truncate text-sm font-bold text-ink">{row.name || "—"}</p>
+                    </div>
+                    <p className="mt-0.5 text-xs text-ink/50">{row.account_name || "—"}</p>
+                  </div>
+                  <button
+                    type="button"
+                    aria-label="复制分享链接"
+                    onClick={() => void copyLink(row.url)}
+                    className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg border border-line bg-white px-2.5 text-xs font-semibold text-ink/70 active:bg-muted"
+                  >
+                    <CopyIcon />
+                    复制
+                  </button>
+                </div>
+                <a
+                  href={row.url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="block truncate text-xs text-primary hover:underline"
+                >
+                  {row.url}
+                </a>
+                <div className={`grid gap-2 rounded-xl bg-canvas px-3 py-2 text-center ${ranged ? "grid-cols-4" : "grid-cols-3"}`}>
+                  <div>
+                    <p className="text-[11px] text-ink/45">浏览</p>
+                    <p className="mt-0.5 text-xs font-bold text-ink tabular-nums">{metricText(row.views)}</p>
+                  </div>
+                  <div>
+                    <p className="text-[11px] text-ink/45">下载</p>
+                    <p className="mt-0.5 text-xs font-bold text-ink tabular-nums">{metricText(row.downloads)}</p>
+                  </div>
+                  <div>
+                    <p className="text-[11px] text-ink/45">转存</p>
+                    <p className="mt-0.5 text-xs font-bold text-ink tabular-nums">{metricText(row.transfers)}</p>
+                  </div>
+                  {ranged ? (
+                    <div>
+                      <p className="text-[11px] text-ink/45">增量</p>
+                      <p className={`mt-0.5 text-xs font-bold tabular-nums ${(row.transfer_delta ?? 0) > 0 ? "text-emerald-600" : "text-ink"}`}>
+                        {deltaText(row.transfer_delta ?? null)}
+                      </p>
+                    </div>
+                  ) : null}
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+
+        <div className="hidden max-h-[32rem] overflow-auto md:block">
           <table className={`w-full border-collapse text-left text-sm ${ranged ? "min-w-[900px]" : "min-w-[800px]"}`}>
             <thead className="sticky top-0 bg-canvas text-[12px] text-ink/50">
               <tr>
@@ -464,7 +539,7 @@ export default function StatsPage({ user }: { user: User }) {
         />
       </section>
       {toast ? (
-        <div className="fixed bottom-6 left-1/2 z-40 -translate-x-1/2 rounded-full bg-[#1f2430] px-4 py-2 text-sm text-white shadow-lg">
+        <div className="fixed bottom-20 left-1/2 z-40 -translate-x-1/2 rounded-full bg-[#1f2430] px-4 py-2 text-sm text-white shadow-lg lg:bottom-6">
           {toast}
         </div>
       ) : null}

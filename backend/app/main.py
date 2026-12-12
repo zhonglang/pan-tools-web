@@ -63,6 +63,11 @@ def create_app() -> FastAPI:
     app.include_router(library.router)
     app.include_router(tieba.router)
     app.include_router(weibo.router)
+
+    @app.get("/api/health", tags=["health"])
+    def health():
+        return {"status": "ok"}
+
     return app
 
 

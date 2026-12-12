@@ -111,6 +111,18 @@ class XunleiAdapter:
             )
             if not page:
                 return entries
+
+    def search(
+        self, cookie: str, directory: str, keyword: str, *, limit: int = 500
+    ) -> list[DirEntry]:
+        needle = keyword.strip().lower()
+        if not needle:
+            return []
+        target_dir = directory.strip().rstrip("/") or "/"
+        entries = self.list_dir(cookie, target_dir)
+        return [
+            entry for entry in entries if needle in entry.name.lower()
+        ][:limit]
         raise TransferFailed()
 
     def create_dir(self, cookie: str, directory: str, name: str) -> DirEntry:
@@ -307,6 +319,42 @@ class XunleiAdapter:
         if item.name != new_name:
             self.rename(cookie, item.path, new_name)
 
+    def move(
+        self,
+        cookie: str,
+        path: str,
+        dest: str,
+        *,
+        sleeper: Callable[[float], None] | None = None,
+    ) -> None:
+        self.move_many(cookie, [path], dest, sleeper=sleeper)
+
+    def move_many(
+        self,
+        cookie: str,
+        paths: list[str],
+        dest: str,
+        *,
+        sleeper: Callable[[float], None] | None = None,
+    ) -> None:
+        ids = [_fid(path) for path in paths if path]
+        if not ids:
+            return
+        wait = sleeper or time.sleep
+        credential = self._live(self._creds(cookie))
+        payload = self._send(
+            "POST",
+            f"{API}/files:batchMove",
+            credential,
+            body={"ids": ids, "to": {"parent_id": _fid(dest)}},
+            action="POST:/drive/v1/files:batchMove",
+        )
+        task_id = (
+            payload.get("task_id") if isinstance(payload.get("task_id"), str) else None
+        )
+        if task_id:
+            self._wait_drive_task(cookie, task_id, wait)
+
     def transfer_share(
         self,
         cookie: str,
@@ -353,10 +401,16 @@ class XunleiAdapter:
     def open_download(self, cookie: str, path: str):
         credential = self._live(self._creds(cookie))
         payload = self._send("GET", f"{API}/files/{_fid(path)}", credential)
-        url = _download_url(payload)
-        if not url:
+        candidates = _download_candidates(payload)
+        if not candidates:
             raise TransferFailed()
-        return stream_ranged_download(self.client, url, {"User-Agent": DOWNLOAD_UA})
+        headers = {"User-Agent": DOWNLOAD_UA}
+        for url in candidates:
+            try:
+                return stream_ranged_download(self.client, url, headers)
+            except TransferFailed:
+                continue
+        raise TransferFailed("迅雷下载节点连接失败")
 
     def list_share_records(self, cookie: str) -> list[dict]:
         credential = self._live(self._creds(cookie))
@@ -754,14 +808,26 @@ def _raise_api(payload: dict, *, invalid: bool) -> None:
     raise TransferFailed()
 
 
-def _download_url(payload: dict) -> str | None:
-    link = payload.get("web_content_link")
-    if isinstance(link, str) and link:
-        return link
+def _download_candidates(payload: dict) -> list[str]:
+    raw: list[str] = []
+
+    def add(value: object) -> None:
+        if isinstance(value, str) and value and value not in raw:
+            raw.append(value)
+
+    add(payload.get("web_content_link"))
+    links = payload.get("links")
+    if isinstance(links, dict):
+        octet = links.get("application/octet-stream")
+        if isinstance(octet, dict):
+            add(octet.get("url"))
+        primary = links.get("primary")
+        if isinstance(primary, dict):
+            add(primary.get("url"))
     medias = payload.get("medias")
     if isinstance(medias, list):
         origin = None
-        available = None
+        available: list[str] = []
         for item in medias:
             if not isinstance(item, dict):
                 continue
@@ -774,17 +840,39 @@ def _download_url(payload: dict) -> str | None:
             if item.get("category") == "category_origin":
                 origin = url
                 break
-            if available is None:
-                available = url
-        if origin or available:
-            return origin or available
-    links = payload.get("links")
-    if isinstance(links, dict):
-        primary = links.get("primary") if isinstance(links.get("primary"), dict) else {}
-        url = primary.get("url") if isinstance(primary, dict) else None
-        if isinstance(url, str) and url:
-            return url
-    return None
+            available.append(url)
+        if origin:
+            add(origin)
+        for url in available:
+            add(url)
+
+    ordered: list[str] = []
+
+    def push(url: str) -> None:
+        if url not in ordered:
+            ordered.append(url)
+
+    for url in raw:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme == "https" and host.endswith(
+            ("-lixian.xunlei.com", ".lixian.xunlei.com")
+        ):
+            # Xunlei vip-lixian edge nodes frequently reset HTTPS (SSL UNEXPECTED_EOF);
+            # HTTP on the same signed URL responds immediately and supports concurrent Range.
+            push("http://" + url[len("https://") :])
+            push(url)
+        elif parsed.scheme == "https":
+            push(url)
+            push("http://" + url[len("https://") :])
+        else:
+            push(url)
+    return ordered
+
+
+def _download_url(payload: dict) -> str | None:
+    candidates = _download_candidates(payload)
+    return candidates[0] if candidates else None
 
 
 def _fid(directory: str) -> str:

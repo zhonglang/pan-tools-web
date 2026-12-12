@@ -3,6 +3,8 @@ import { createPortal } from "react-dom";
 import { Link, useNavigate } from "react-router-dom";
 import {
   api,
+  asBaiduRiskVerify,
+  type BaiduRiskVerifyDetail,
   type CopyTargetResult,
   type DirEntry,
   type DownloadTask,
@@ -15,6 +17,8 @@ import { planBatchRename, type BatchRenameSide } from "../batchRename";
 import AccountRail from "../components/AccountRail";
 import CopyToPicker from "../components/CopyToPicker";
 import FolderPicker, { type FolderCrumb } from "../components/FolderPicker";
+import MoveToPicker from "../components/MoveToPicker";
+import SearchInput from "../components/SearchInput";
 import TablePager, { PAGE_SIZE, pageOf } from "../components/TablePager";
 import { workbookText } from "../sheets";
 
@@ -26,7 +30,7 @@ function formatBytes(value: number) {
     size /= 1024;
     unit += 1;
   }
-  return `${unit === 0 ? size : size.toFixed(1)} ${units[unit]}`;
+  return `${unit === 0 ? size : size.toFixed(2)} ${units[unit]}`;
 }
 
 function downloadLabel(task: DownloadTask) {
@@ -80,7 +84,7 @@ function saveBrowseMemory(userId: number, memory: BrowseMemory) {
   }
 }
 
-type TableSort = { key: "name" | "created" | "modified"; dir: "asc" | "desc" };
+type TableSort = { key: "name" | "size" | "created" | "modified"; dir: "asc" | "desc" };
 
 function compareEntries(left: DirEntry, right: DirEntry, sort: TableSort | null) {
   if (sort === null) {
@@ -93,6 +97,15 @@ function compareEntries(left: DirEntry, right: DirEntry, sort: TableSort | null)
     if (byName !== 0) return byName * factor;
     return left.path.localeCompare(right.path, "zh-CN");
   }
+  if (sort.key === "size") {
+    const leftSize = left.is_dir || left.size == null ? null : left.size;
+    const rightSize = right.is_dir || right.size == null ? null : right.size;
+    if (leftSize == null && rightSize == null) return left.name.localeCompare(right.name, "zh-CN");
+    if (leftSize == null) return 1;
+    if (rightSize == null) return -1;
+    if (leftSize !== rightSize) return (leftSize - rightSize) * factor;
+    return left.name.localeCompare(right.name, "zh-CN");
+  }
   const leftTime = sort.key === "created" ? left.created_at : left.modified_at;
   const rightTime = sort.key === "created" ? right.created_at : right.modified_at;
   if (leftTime == null && rightTime == null) return left.name.localeCompare(right.name, "zh-CN");
@@ -100,6 +113,11 @@ function compareEntries(left: DirEntry, right: DirEntry, sort: TableSort | null)
   if (rightTime == null) return -1;
   if (leftTime !== rightTime) return (leftTime - rightTime) * factor;
   return left.name.localeCompare(right.name, "zh-CN");
+}
+
+function formatEntrySize(entry: DirEntry) {
+  if (entry.is_dir || entry.size == null) return "--";
+  return formatBytes(entry.size);
 }
 
 function formatStamp(value: number | null) {
@@ -323,6 +341,7 @@ export default function TransferPage({ user }: { user: User }) {
   const [sheetName, setSheetName] = useState("");
   const [sheetOver, setSheetOver] = useState(false);
   const [busyPath, setBusyPath] = useState<string | null>(null);
+  const [downloadingPaths, setDownloadingPaths] = useState<Record<string, boolean>>({});
   const [renameTarget, setRenameTarget] = useState<DirEntry | null>(null);
   const [renameValue, setRenameValue] = useState("");
   const [linkedRename, setLinkedRename] = useState(false);
@@ -332,6 +351,15 @@ export default function TransferPage({ user }: { user: User }) {
   const renameTargetRef = useRef<DirEntry | null>(null);
   renameTargetRef.current = renameTarget;
   const [deleteTarget, setDeleteTarget] = useState<DirEntry | null>(null);
+  const [riskVerify, setRiskVerify] = useState<{
+    detail: BaiduRiskVerifyDetail;
+    retry: () => Promise<void>;
+  } | null>(null);
+  const [riskCode, setRiskCode] = useState("");
+  const [riskError, setRiskError] = useState("");
+  const [riskSending, setRiskSending] = useState(false);
+  const [riskChecking, setRiskChecking] = useState(false);
+  const [riskSent, setRiskSent] = useState(false);
   const [copyTarget, setCopyTarget] = useState<DirEntry | null>(null);
   const [copyPending, setCopyPending] = useState(false);
   const [copyError, setCopyError] = useState("");
@@ -360,9 +388,25 @@ export default function TransferPage({ user }: { user: User }) {
   const [batchSide, setBatchSide] = useState<BatchRenameSide>("front");
   const [batchStart, setBatchStart] = useState("");
   const [batchError, setBatchError] = useState("");
+  const [mobileActionEntry, setMobileActionEntry] = useState<DirEntry | null>(null);
+  const [openMorePath, setOpenMorePath] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!openMorePath) return;
+    const close = () => setOpenMorePath(null);
+    window.addEventListener("click", close);
+    return () => window.removeEventListener("click", close);
+  }, [openMorePath]);
   const [batchPending, setBatchPending] = useState(false);
   const [batchDeleteOpen, setBatchDeleteOpen] = useState(false);
   const [batchDeletePending, setBatchDeletePending] = useState(false);
+  const [moveTargets, setMoveTargets] = useState<DirEntry[]>([]);
+  const [movePending, setMovePending] = useState(false);
+  const [moveError, setMoveError] = useState("");
+  const [batchCopyTargets, setBatchCopyTargets] = useState<DirEntry[]>([]);
+  const [batchCopyPending, setBatchCopyPending] = useState(false);
+  const [batchCopyError, setBatchCopyError] = useState("");
+  const [batchCopyFailures, setBatchCopyFailures] = useState<CopyTargetResult[]>([]);
   const [shareResult, setShareResult] = useState<{ name: string; url: string; password: string } | null>(null);
   const [copied, setCopied] = useState(false);
   const [toast, setToast] = useState("");
@@ -499,6 +543,34 @@ export default function TransferPage({ user }: { user: User }) {
     };
   }, [hasRunningUploads]);
 
+  const activeSearch = keyword.trim();
+  const recursiveSearch = account?.provider !== "xunlei";
+  const remoteSearchQuery = recursiveSearch ? activeSearch : "";
+  const searchComposing = useRef(false);
+
+  useEffect(() => {
+    if (searchComposing.current) return;
+    const trimmed = query.trim();
+    if (!trimmed) {
+      if (keyword) {
+        setChecked({});
+        setKeyword("");
+      }
+      return;
+    }
+    if (trimmed === keyword) return;
+    if (!recursiveSearch) {
+      setKeyword(trimmed);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      if (searchComposing.current) return;
+      setChecked({});
+      setKeyword(trimmed);
+    }, 450);
+    return () => window.clearTimeout(timer);
+  }, [query, recursiveSearch, keyword]);
+
   useEffect(() => {
     if (accountId === null || !canBrowse) {
       setEntries([]);
@@ -507,8 +579,10 @@ export default function TransferPage({ user }: { user: User }) {
     }
     let cancelled = false;
     setLoading(true);
-    api
-      .files(accountId, directory)
+    const request = remoteSearchQuery
+      ? api.searchFiles(accountId, directory, remoteSearchQuery)
+      : api.files(accountId, directory);
+    request
       .then((rows) => {
         if (cancelled) return;
         setEntries(rows);
@@ -527,17 +601,17 @@ export default function TransferPage({ user }: { user: User }) {
     return () => {
       cancelled = true;
     };
-  }, [accountId, canBrowse, directory, reloadKey]);
+  }, [accountId, canBrowse, directory, reloadKey, remoteSearchQuery]);
 
   const recognized = useMemo(() => recognizeShares(links), [links]);
 
   const visible = useMemo(() => {
-    const needle = keyword.trim().toLowerCase();
-    return entries
-      .filter((entry) => (needle ? entry.name.toLowerCase().includes(needle) : true))
-      .slice()
-      .sort((left, right) => compareEntries(left, right, tableSort));
-  }, [entries, keyword, tableSort]);
+    const filtered =
+      !recursiveSearch && activeSearch
+        ? entries.filter((entry) => entry.name.toLowerCase().includes(activeSearch.toLowerCase()))
+        : entries;
+    return filtered.slice().sort((left, right) => compareEntries(left, right, tableSort));
+  }, [activeSearch, entries, recursiveSearch, tableSort]);
 
   useEffect(() => {
     setPage(1);
@@ -587,6 +661,106 @@ export default function TransferPage({ user }: { user: User }) {
     }
   }
 
+  async function submitBatchCopyTo(dest: string) {
+    if (accountId === null || batchCopyTargets.length === 0 || batchCopyPending) return;
+    setBatchCopyPending(true);
+    setBatchCopyError("");
+    setBatchCopyFailures([]);
+    setError("");
+    setNotice("");
+    const currentAccount = accountId;
+    const targets = [...batchCopyTargets];
+    const items = targets.map((entry) => ({
+      path: entry.path,
+      fs_id: entry.fs_id,
+      name: entry.name,
+      is_dir: entry.is_dir,
+    }));
+    const applyResult = (result: { succeeded: number; failed: number; results: CopyTargetResult[] }) => {
+      const failed = result.results.filter((row) => !row.ok);
+      if (result.failed === 0) {
+        setBatchCopyTargets([]);
+        setBatchCopyError("");
+        setBatchCopyFailures([]);
+        setChecked((current) => {
+          const next = { ...current };
+          for (const entry of targets) delete next[entry.path];
+          return next;
+        });
+        setReloadKey((value) => value + 1);
+        showToast(targets.length === 1 ? `已复制「${targets[0].name}」` : `已复制 ${result.succeeded} 项`);
+      } else if (result.succeeded > 0) {
+        setBatchCopyFailures(failed);
+        setReloadKey((value) => value + 1);
+        showToast(`已复制 ${result.succeeded} 项，${result.failed} 项失败`);
+      } else {
+        setBatchCopyError(failed[0]?.error || "复制失败");
+        setBatchCopyFailures(failed);
+      }
+    };
+    try {
+      const result = await api.copyFilesBatch(currentAccount, { items, dest });
+      applyResult(result);
+    } catch (caught) {
+      const risk = asBaiduRiskVerify(caught);
+      if (risk) {
+        setBatchCopyTargets([]);
+        setBatchCopyError("");
+        setBatchCopyFailures([]);
+        openRiskVerify(risk, async () => {
+          const result = await api.copyFilesBatch(currentAccount, { items, dest });
+          applyResult(result);
+        });
+      } else {
+        setBatchCopyError(caught instanceof Error ? caught.message : "复制失败");
+      }
+    } finally {
+      setBatchCopyPending(false);
+    }
+  }
+
+  async function submitMoveTo(dest: string) {
+    if (accountId === null || moveTargets.length === 0 || movePending) return;
+    setMovePending(true);
+    setMoveError("");
+    setError("");
+    setNotice("");
+    const currentAccount = accountId;
+    const targets = [...moveTargets];
+    const paths = targets.map((entry) => entry.path);
+    const sourceDir = directory;
+    const successText = targets.length === 1 ? `已移动「${targets[0].name}」` : `已移动 ${targets.length} 项`;
+    const onMoved = () => {
+      setMoveTargets([]);
+      setMoveError("");
+      setChecked((current) => {
+        const next = { ...current };
+        for (const path of paths) delete next[path];
+        return next;
+      });
+      setReloadKey((value) => value + 1);
+      showToast(successText);
+    };
+    try {
+      await api.moveFiles(currentAccount, paths, dest, sourceDir);
+      onMoved();
+    } catch (caught) {
+      const risk = asBaiduRiskVerify(caught);
+      if (risk) {
+        setMoveTargets([]);
+        setMoveError("");
+        openRiskVerify(risk, async () => {
+          await api.moveFiles(currentAccount, paths, dest, sourceDir);
+          onMoved();
+        });
+      } else {
+        setMoveError(caught instanceof Error ? caught.message : "移动失败");
+      }
+    } finally {
+      setMovePending(false);
+    }
+  }
+
   async function shareEntry(entry: DirEntry) {
     if (accountId === null || busyPath) return;
     setBusyPath(entry.path);
@@ -602,11 +776,38 @@ export default function TransferPage({ user }: { user: User }) {
     }
   }
 
+  function setDownloading(path: string, active: boolean) {
+    setDownloadingPaths((current) => {
+      if (active) return { ...current, [path]: true };
+      if (!current[path]) return current;
+      const next = { ...current };
+      delete next[path];
+      return next;
+    });
+  }
+
   async function downloadEntry(entry: DirEntry) {
-    if (accountId === null || busyPath) return;
+    if (accountId === null || busyPath || downloadingPaths[entry.path]) return;
     setError("");
+    setDownloading(entry.path, true);
     if (!entry.is_dir) {
-      api.downloadFile(accountId, entry.path, setError, entry.name);
+      let cleared = false;
+      const clear = () => {
+        if (cleared) return;
+        cleared = true;
+        setDownloading(entry.path, false);
+      };
+      const timer = window.setTimeout(clear, 2200);
+      api.downloadFile(
+        accountId,
+        entry.path,
+        (message) => {
+          window.clearTimeout(timer);
+          clear();
+          setError(message);
+        },
+        entry.name,
+      );
       return;
     }
     try {
@@ -614,6 +815,8 @@ export default function TransferPage({ user }: { user: User }) {
       setDownloads((current) => [task, ...current.filter((item) => item.id !== task.id)]);
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "下载失败");
+    } finally {
+      setDownloading(entry.path, false);
     }
   }
 
@@ -690,8 +893,11 @@ export default function TransferPage({ user }: { user: User }) {
 
   async function confirmRename() {
     if (accountId === null || renameTarget === null || busyPath || renameLock.current) return;
+    const target = renameTarget;
+    const account = accountId;
+    const useLinked = linkedRename;
     const name = renameValue.trim();
-    if (name === renameTarget.name) {
+    if (name === target.name) {
       setRenameTarget(null);
       setLinkedRename(false);
       return;
@@ -701,25 +907,35 @@ export default function TransferPage({ user }: { user: User }) {
       return;
     }
     renameLock.current = true;
-    setBusyPath(renameTarget.path);
+    setBusyPath(target.path);
     setError("");
     setNotice("");
     try {
-      if (linkedRename) {
-        const result = await api.linkedRename(accountId, renameTarget.path, renameTarget.name, name);
+      if (useLinked) {
+        const result = await api.linkedRename(account, target.path, target.name, name);
         if (result.failed > 0) {
           setError(result.errors[0] || "部分关联重命名失败");
         } else {
           setNotice("已关联改名");
         }
       } else {
-        await api.renameFile(accountId, renameTarget.path, name);
+        await api.renameFile(account, target.path, name);
       }
       setRenameTarget(null);
       setLinkedRename(false);
       setReloadKey((value) => value + 1);
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "重命名失败");
+      const risk = asBaiduRiskVerify(caught);
+      if (risk && !useLinked) {
+        setRenameTarget(null);
+        setLinkedRename(false);
+        openRiskVerify(risk, async () => {
+          await api.renameFile(account, target.path, name);
+          setReloadKey((value) => value + 1);
+        });
+      } else {
+        setError(caught instanceof Error ? caught.message : "重命名失败");
+      }
     } finally {
       renameLock.current = false;
       setBusyPath(null);
@@ -730,18 +946,86 @@ export default function TransferPage({ user }: { user: User }) {
     (row) => accountId === row.account_id && directory === row.directory,
   );
 
+  function openRiskVerify(detail: BaiduRiskVerifyDetail, retry: () => Promise<void>) {
+    setRiskVerify({ detail, retry });
+    setRiskCode("");
+    setRiskError("");
+    setRiskSending(false);
+    setRiskChecking(false);
+    setRiskSent(false);
+    setError("");
+  }
+
   async function confirmDelete() {
     if (accountId === null || deleteTarget === null || busyPath) return;
-    setBusyPath(deleteTarget.path);
+    const target = deleteTarget;
+    const account = accountId;
+    setBusyPath(target.path);
     setError("");
     try {
-      await api.deleteFile(accountId, deleteTarget.path);
+      await api.deleteFile(account, target.path);
       setDeleteTarget(null);
       setReloadKey((value) => value + 1);
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "删除失败");
+      const risk = asBaiduRiskVerify(caught);
+      if (risk) {
+        setDeleteTarget(null);
+        openRiskVerify(risk, async () => {
+          await api.deleteFile(account, target.path);
+          setReloadKey((value) => value + 1);
+        });
+      } else {
+        setError(caught instanceof Error ? caught.message : "删除失败");
+      }
     } finally {
       setBusyPath(null);
+    }
+  }
+
+  async function sendRiskCode() {
+    if (accountId === null || riskVerify === null || riskSending) return;
+    setRiskSending(true);
+    setRiskError("");
+    try {
+      await api.sendBaiduRiskVerify(accountId, riskVerify.detail.authwidget, "sms");
+      setRiskSent(true);
+    } catch (caught) {
+      setRiskError(caught instanceof Error ? caught.message : "验证码发送失败");
+    } finally {
+      setRiskSending(false);
+    }
+  }
+
+  async function submitRiskVerify() {
+    if (accountId === null || riskVerify === null || riskChecking) return;
+    const code = riskCode.trim();
+    if (!code) {
+      setRiskError("请输入验证码");
+      return;
+    }
+    setRiskChecking(true);
+    setRiskError("");
+    const pending = riskVerify;
+    try {
+      await api.checkBaiduRiskVerify(accountId, pending.detail.authwidget, code, "sms");
+      try {
+        await pending.retry();
+        setRiskVerify(null);
+        setNotice("安全验证通过，操作已完成");
+      } catch (retryError) {
+        const risk = asBaiduRiskVerify(retryError);
+        if (risk) {
+          openRiskVerify(risk, pending.retry);
+          setRiskError("仍需验证，请重新获取验证码");
+        } else {
+          setRiskVerify(null);
+          setError(retryError instanceof Error ? retryError.message : "操作失败");
+        }
+      }
+    } catch (caught) {
+      setRiskError(caught instanceof Error ? caught.message : "安全验证失败");
+    } finally {
+      setRiskChecking(false);
     }
   }
 
@@ -843,26 +1127,36 @@ export default function TransferPage({ user }: { user: User }) {
   const batchPlan = batchRenameOpen ? planBatchRename(renameTargets, batchSide, batchStart) : null;
   const baiduLocked = account?.provider === "baidu";
   const xunleiQuick = account?.provider === "xunlei";
-  const columnCount = user.paid_features ? 6 : 5;
+  const columnCount = user.paid_features ? 7 : 6;
 
   async function confirmBatchDelete() {
     if (accountId === null || batchDeletePending || chosen.length === 0) return;
     setBatchDeletePending(true);
     setError("");
     setNotice("");
+    const account = accountId;
     const targets = [...chosen];
+    const paths = targets.map((entry) => entry.path);
     try {
-      await api.deleteFiles(
-        accountId,
-        targets.map((entry) => entry.path),
-      );
+      await api.deleteFiles(account, paths);
       setChecked({});
       setBatchDeleteOpen(false);
       setReloadKey((value) => value + 1);
       setNotice(`已删除 ${targets.length} 项`);
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "删除失败");
-      setReloadKey((value) => value + 1);
+      const risk = asBaiduRiskVerify(caught);
+      if (risk) {
+        setBatchDeleteOpen(false);
+        openRiskVerify(risk, async () => {
+          await api.deleteFiles(account, paths);
+          setChecked({});
+          setReloadKey((value) => value + 1);
+          setNotice(`已删除 ${targets.length} 项`);
+        });
+      } else {
+        setError(caught instanceof Error ? caught.message : "删除失败");
+        setReloadKey((value) => value + 1);
+      }
     } finally {
       setBatchDeletePending(false);
     }
@@ -964,137 +1258,99 @@ export default function TransferPage({ user }: { user: User }) {
   const parent = parentOf(directory);
 
   return (
-    <div className="flex min-h-[calc(100dvh-6.5rem)] flex-col bg-canvas lg:h-dvh lg:min-h-0 lg:flex-row">
+    <div className="flex min-h-[calc(100dvh-7.75rem)] flex-col bg-canvas lg:h-dvh lg:min-h-0 lg:flex-row">
       <AccountRail accounts={accounts} accountId={accountId} onSelect={openAccount} />
 
       <section className="flex min-h-0 min-w-0 flex-1 flex-col">
-        <div className="flex flex-wrap items-center gap-2 border-b border-[#e8eaef] bg-white px-4 py-3">
-          <form
-            className="flex min-w-[12rem] flex-1 items-center"
-            onSubmit={(event) => {
-              event.preventDefault();
-              setKeyword(query);
-            }}
-          >
-            <input
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-              placeholder="搜索当前目录中的文件"
-              className="h-9 min-w-0 flex-1 rounded-l-full border border-[#e4e7ee] bg-[#f7f8fa] px-4 text-sm outline-none"
-            />
-            <button type="submit" className="h-9 rounded-r-full bg-ink px-4 text-sm font-medium text-white">
-              搜索
-            </button>
-          </form>
-          <button
-            type="button"
+        <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[#e8eaef] bg-white px-3 py-2.5 sm:gap-3 sm:px-4 sm:py-3">
+          <SearchInput
+            value={query}
             disabled={!canBrowse}
-            onClick={() => {
-              setTargetPath(directory);
-              setTargetTrail(usesFileId(account?.provider) ? trail : crumbs(directory));
-              setDialogError("");
-              setComposer(true);
+            placeholder={recursiveSearch ? "搜索当前目录及子目录（回车立即搜索）" : "搜索当前目录中的文件"}
+            ariaLabel="搜索文件"
+            className="w-full min-w-0 sm:min-w-[14rem] sm:max-w-md sm:flex-1"
+            onCompositionChange={(composing) => {
+              searchComposing.current = composing;
             }}
-            className="inline-flex h-9 shrink-0 items-center justify-center rounded-full bg-ink px-4 text-sm font-medium text-white disabled:opacity-40"
-          >
-            转存分享
-          </button>
-          {user.paid_features ? (
-            <>
-              <button
-                type="button"
-                disabled={!canBrowse || loading || folders.length === 0}
-                onClick={() => selectMatching(folders)}
-                className="relative inline-flex h-9 shrink-0 items-center justify-center whitespace-nowrap rounded-full border border-[#e4e7ee] bg-white px-4 text-sm font-medium text-[#344054] disabled:opacity-40"
-              >
-                <span className="invisible" aria-hidden="true">
-                  取消已选文件夹
-                </span>
-                <span className="absolute inset-0 grid place-items-center">
-                  {allFoldersSelected ? "取消已选文件夹" : "全选文件夹"}
-                </span>
-              </button>
-              <button
-                type="button"
-                disabled={!canBrowse || chosen.length === 0}
-                onClick={openBatchShare}
-                className="inline-flex h-9 shrink-0 items-center justify-center whitespace-nowrap rounded-full bg-ink px-4 text-sm font-medium text-white disabled:opacity-40"
-              >
-                分享已选
-                <span className="inline-block min-w-[2ch] text-center tabular-nums">{chosen.length}</span>
-                项
-              </button>
-              <button
-                type="button"
-                disabled={!canBrowse || chosen.length === 0}
-                onClick={openBatchRename}
-                className="inline-flex h-9 shrink-0 items-center justify-center whitespace-nowrap rounded-full border border-[#e4e7ee] bg-white px-4 text-sm font-medium text-[#344054] disabled:opacity-40"
-              >
-                批量重命名
-              </button>
-              <button
-                type="button"
-                disabled={!canBrowse || chosen.length === 0 || batchDeletePending}
-                onClick={() => {
-                  setError("");
-                  setBatchDeleteOpen(true);
-                }}
-                className="inline-flex h-9 shrink-0 items-center justify-center whitespace-nowrap rounded-full border border-[#fecdca] bg-white px-4 text-sm font-medium text-[#b42318] disabled:opacity-40"
-              >
-                删除
-                <span className="inline-block min-w-[2ch] text-center tabular-nums">{chosen.length}</span>
-                项
-              </button>
-            </>
-          ) : null}
-          <button
-            type="button"
-            disabled={!canBrowse || accountId === null}
-            onClick={() => {
-              setMkdirName("");
-              setError("");
-              setMkdirOpen(true);
+            onChange={(next) => setQuery(next)}
+            onClear={() => {
+              setQuery("");
+              setKeyword("");
+              setChecked({});
             }}
-            className="inline-flex h-9 shrink-0 items-center justify-center rounded-full border border-[#e4e7ee] bg-white px-4 text-sm font-medium text-[#344054] disabled:opacity-40"
-          >
-            新建目录
-          </button>
-          <div className="relative">
+            onSubmit={() => {
+              setChecked({});
+              setKeyword(query.trim());
+            }}
+          />
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={!canBrowse}
+              onClick={() => {
+                setTargetPath(directory);
+                setTargetTrail(usesFileId(account?.provider) ? trail : crumbs(directory));
+                setDialogError("");
+                setComposer(true);
+              }}
+              className="inline-flex h-9 shrink-0 items-center justify-center rounded-full bg-ink px-4 text-sm font-medium text-white shadow-xs transition hover:opacity-95 disabled:opacity-40"
+            >
+              转存分享
+            </button>
+            <div className="relative">
+              <button
+                type="button"
+                disabled={!canBrowse || accountId === null}
+                onClick={() => setUploadMenu((open) => !open)}
+                className="inline-flex h-9 shrink-0 items-center justify-center gap-1 rounded-full border border-[#e4e7ee] bg-white px-3.5 text-sm font-medium text-[#344054] transition hover:border-[#cfd5e2] hover:bg-[#f9fafb] disabled:opacity-40"
+              >
+                上传
+                <span className="text-xs text-[#98a2b3]" aria-hidden="true">
+                  ▾
+                </span>
+              </button>
+              {uploadMenu ? (
+                <div className="absolute right-0 z-20 mt-1 w-36 overflow-hidden rounded-xl border border-[#e4e7ee] bg-white py-1 shadow-lg">
+                  <button
+                    type="button"
+                    className="block w-full px-3 py-2 text-left text-sm text-[#344054] hover:bg-muted"
+                    onClick={() => openUploadPicker(directory, "file")}
+                  >
+                    上传文件
+                  </button>
+                  <button
+                    type="button"
+                    className="block w-full px-3 py-2 text-left text-sm text-[#344054] hover:bg-muted"
+                    onClick={() => openUploadPicker(directory, "folder")}
+                  >
+                    上传文件夹
+                  </button>
+                </div>
+              ) : null}
+            </div>
             <button
               type="button"
               disabled={!canBrowse || accountId === null}
-              onClick={() => setUploadMenu((open) => !open)}
-              className="inline-flex h-9 shrink-0 items-center justify-center rounded-full border border-[#e4e7ee] bg-white px-4 text-sm font-medium text-[#344054] disabled:opacity-40"
+              onClick={() => {
+                setMkdirName("");
+                setError("");
+                setMkdirOpen(true);
+              }}
+              className="inline-flex h-9 shrink-0 items-center justify-center rounded-full border border-[#e4e7ee] bg-white px-3.5 text-sm font-medium text-[#344054] transition hover:border-[#cfd5e2] hover:bg-[#f9fafb] disabled:opacity-40"
             >
-              上传
+              新建目录
             </button>
-            {uploadMenu ? (
-              <div className="absolute right-0 z-20 mt-1 w-36 overflow-hidden rounded-xl border border-[#e4e7ee] bg-white py-1 shadow-lg">
-                <button
-                  type="button"
-                  className="block w-full px-3 py-2 text-left text-sm text-[#344054] hover:bg-muted"
-                  onClick={() => openUploadPicker(directory, "file")}
-                >
-                  上传文件
-                </button>
-                <button
-                  type="button"
-                  className="block w-full px-3 py-2 text-left text-sm text-[#344054] hover:bg-muted"
-                  onClick={() => openUploadPicker(directory, "folder")}
-                >
-                  上传文件夹
-                </button>
-              </div>
-            ) : null}
+            <button
+              type="button"
+              onClick={() => setReloadKey((value) => value + 1)}
+              className="grid h-9 w-9 shrink-0 place-items-center rounded-full border border-[#e4e7ee] bg-white text-[#667085] transition hover:border-[#cfd5e2] hover:bg-[#f9fafb]"
+              aria-label="刷新"
+              title="刷新"
+            >
+              ↻
+            </button>
           </div>
-          <button
-            type="button"
-            onClick={() => setReloadKey((value) => value + 1)}
-            className="grid h-9 w-9 place-items-center rounded-full border border-[#e4e7ee] bg-white text-[#667085]"
-            aria-label="刷新"
-          >
-            ↻
-          </button>
         </div>
         <input
           ref={uploadFileInput}
@@ -1112,38 +1368,164 @@ export default function TransferPage({ user }: { user: User }) {
           onChange={(event) => void onUploadSelected(event.target.files)}
         />
 
-        <div className="flex items-center gap-3 border-b border-[#eef0f4] bg-white px-4 py-2.5 text-sm text-[#344054]">
-          <button
-            type="button"
-            disabled={parent === null}
-            onClick={() => parent && openDirectory(parent)}
-            className="inline-flex items-center gap-1 rounded-lg px-1 py-1 text-[#667085] disabled:opacity-35"
-          >
-            <span aria-hidden="true">←</span>
-            返回
-          </button>
-          <span className="h-4 w-px bg-[#e4e7ee]" />
-          <nav className="flex min-w-0 flex-1 flex-wrap items-center gap-1">
-            {(usesFileId(account?.provider) ? trail : crumbs(directory)).map((crumb, index) => (
-              <span key={crumb.path} className="flex items-center gap-1">
-                {index > 0 ? <span className="text-[#d0d5dd]">/</span> : null}
+        {user.paid_features && chosen.length > 0 ? (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#ccfbf1] bg-[#f0fdfa] px-4 py-2 text-sm">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <span className="font-medium text-primary-dark">
+                已选 <span className="tabular-nums">{chosen.length}</span> 项
+              </span>
+              <button
+                type="button"
+                onClick={() => setChecked({})}
+                className="text-xs text-[#667085] hover:text-[#1f2430]"
+              >
+                取消选择
+              </button>
+              {folders.length > 0 ? (
+                <>
+                  <span className="h-3.5 w-px bg-[#99f6e4]" />
+                  <button
+                    type="button"
+                    disabled={!canBrowse || loading}
+                    onClick={() => selectMatching(folders)}
+                    className="text-xs font-medium text-primary-dark hover:underline disabled:opacity-40"
+                  >
+                    {allFoldersSelected ? "取消已选文件夹" : "全选文件夹"}
+                  </button>
+                </>
+              ) : null}
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                disabled={!canBrowse}
+                onClick={openBatchShare}
+                className="inline-flex h-8 shrink-0 items-center justify-center whitespace-nowrap rounded-full bg-ink px-3.5 text-xs font-medium text-white disabled:opacity-40"
+              >
+                分享
+              </button>
+              <button
+                type="button"
+                disabled={!canBrowse || batchCopyPending}
+                onClick={() => {
+                  setError("");
+                  setBatchCopyError("");
+                  setBatchCopyFailures([]);
+                  setBatchCopyTargets([...chosen]);
+                }}
+                className="inline-flex h-8 shrink-0 items-center justify-center whitespace-nowrap rounded-full border border-[#d0d5dd] bg-white px-3.5 text-xs font-medium text-[#344054] hover:bg-[#f9fafb] disabled:opacity-40"
+              >
+                复制
+              </button>
+              <button
+                type="button"
+                disabled={!canBrowse || movePending}
+                onClick={() => {
+                  setError("");
+                  setMoveError("");
+                  setMoveTargets([...chosen]);
+                }}
+                className="inline-flex h-8 shrink-0 items-center justify-center whitespace-nowrap rounded-full border border-[#d0d5dd] bg-white px-3.5 text-xs font-medium text-[#344054] hover:bg-[#f9fafb] disabled:opacity-40"
+              >
+                移动
+              </button>
+              <button
+                type="button"
+                disabled={!canBrowse}
+                onClick={openBatchRename}
+                className="inline-flex h-8 shrink-0 items-center justify-center whitespace-nowrap rounded-full border border-[#d0d5dd] bg-white px-3.5 text-xs font-medium text-[#344054] hover:bg-[#f9fafb] disabled:opacity-40"
+              >
+                重命名
+              </button>
+              <button
+                type="button"
+                disabled={!canBrowse || batchDeletePending}
+                onClick={() => {
+                  setError("");
+                  setBatchDeleteOpen(true);
+                }}
+                className="inline-flex h-8 shrink-0 items-center justify-center whitespace-nowrap rounded-full border border-[#fecdca] bg-white px-3.5 text-xs font-medium text-[#b42318] hover:bg-[#fef3f2] disabled:opacity-40"
+              >
+                删除
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="flex flex-wrap items-center gap-3 border-b border-[#eef0f4] bg-white px-4 py-2 text-sm text-[#344054]">
+            {activeSearch ? (
+              <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+                <span className="inline-flex items-center rounded-full bg-muted px-2.5 py-0.5 text-xs font-medium text-primary-dark">
+                  {recursiveSearch ? `级联搜索：${activeSearch}` : `搜索：${activeSearch}`}
+                </span>
+                <span className="text-xs text-[#667085]">
+                  {loading
+                    ? recursiveSearch
+                      ? "正在搜索当前目录及子目录…"
+                      : "正在读取目录"
+                    : recursiveSearch
+                      ? `共找到 ${visible.length} 项（含子目录）`
+                      : `当前目录共找到 ${visible.length} 项`}
+                </span>
                 <button
                   type="button"
-                  className="inline-flex items-center gap-1 rounded-lg px-1.5 py-1 hover:bg-muted"
-                  onClick={() => openDirectory(crumb.path)}
+                  onClick={() => {
+                    setQuery("");
+                    setKeyword("");
+                    setChecked({});
+                  }}
+                  className="text-xs font-medium text-primary hover:underline"
                 >
-                  {index === 0 ? (
-                    <svg viewBox="0 0 24 24" className="h-4 w-4 text-[#98a2b3]" aria-hidden="true">
-                      <path fill="currentColor" d="M4 10.5 12 4l8 6.5V20a1 1 0 0 1-1 1h-5v-6H10v6H5a1 1 0 0 1-1-1v-9.5Z" />
-                    </svg>
-                  ) : null}
-                  {crumb.name}
+                  退出搜索
                 </button>
-              </span>
-            ))}
-          </nav>
-          <span className="hidden shrink-0 text-xs text-[#98a2b3] sm:inline">双击文件夹进入下一级</span>
-        </div>
+              </div>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  disabled={parent === null}
+                  onClick={() => parent && openDirectory(parent)}
+                  className="inline-flex items-center gap-1 rounded-lg px-1 py-1 text-[#667085] disabled:opacity-35"
+                >
+                  <span aria-hidden="true">←</span>
+                  返回
+                </button>
+                <span className="h-4 w-px bg-[#e4e7ee]" />
+                <nav className="flex min-w-0 flex-1 flex-wrap items-center gap-1">
+                  {(usesFileId(account?.provider) ? trail : crumbs(directory)).map((crumb, index) => (
+                    <span key={crumb.path} className="flex items-center gap-1">
+                      {index > 0 ? <span className="text-[#d0d5dd]">/</span> : null}
+                      <button
+                        type="button"
+                        className="inline-flex items-center gap-1 rounded-lg px-1.5 py-1 hover:bg-muted"
+                        onClick={() => openDirectory(crumb.path)}
+                      >
+                        {index === 0 ? (
+                          <svg viewBox="0 0 24 24" className="h-4 w-4 text-[#98a2b3]" aria-hidden="true">
+                            <path fill="currentColor" d="M4 10.5 12 4l8 6.5V20a1 1 0 0 1-1 1h-5v-6H10v6H5a1 1 0 0 1-1-1v-9.5Z" />
+                          </svg>
+                        ) : null}
+                        {crumb.name}
+                      </button>
+                    </span>
+                  ))}
+                </nav>
+              </>
+            )}
+            <div className="flex shrink-0 items-center gap-2">
+              {user.paid_features && !loading && folders.length > 0 ? (
+                <button
+                  type="button"
+                  disabled={!canBrowse}
+                  onClick={() => selectMatching(folders)}
+                  className="inline-flex h-7 items-center rounded-full border border-[#e4e7ee] bg-white px-3 text-xs font-medium text-[#475467] hover:bg-[#f9fafb] disabled:opacity-40"
+                >
+                  {allFoldersSelected ? "取消已选文件夹" : "全选文件夹"}
+                </button>
+              ) : null}
+              <span className="hidden text-xs text-[#98a2b3] md:inline">双击进入目录</span>
+            </div>
+          </div>
+        )}
 
         {error ? <p className="mx-4 mt-3 rounded-xl bg-red-50 px-4 py-3 text-sm text-danger">{error}</p> : null}
         {notice ? <p className="mx-4 mt-3 rounded-xl bg-emerald-50 px-4 py-3 text-sm text-[#067647]">{notice}</p> : null}
@@ -1154,13 +1536,149 @@ export default function TransferPage({ user }: { user: User }) {
           ) : !canBrowse ? (
             <p className="px-6 py-16 text-sm text-[#667085]">
               这个账号还不能浏览目录。请到
-              <Link to="/accounts" className="font-medium text-primary-dark">
-                网盘账号
+              <Link to="/settings?tab=accounts" className="font-medium text-primary-dark hover:underline">
+                系统配置 · 网盘账号
               </Link>
               重新登录。
             </p>
           ) : (
-            <table className="w-full table-fixed text-left text-sm">
+            <>
+              {/* Mobile card list */}
+              <div className="divide-y divide-[#eef0f4] bg-white md:hidden">
+                {loading ? (
+                  <div className="flex items-center justify-center gap-2 px-4 py-12 text-sm text-[#667085]">
+                    <Spinner />
+                    <span>正在加载目录…</span>
+                  </div>
+                ) : visible.length === 0 ? (
+                  <div className="px-4 py-14 text-center text-sm text-[#667085]">
+                    {activeSearch ? "没有找到匹配的文件或文件夹。" : "当前目录为空。"}
+                  </div>
+                ) : (
+                  paged.rows.map((entry) => {
+                    const isRenaming = renameTarget?.path === entry.path;
+                    const isBusy = busyPath === entry.path || Boolean(downloadingPaths[entry.path]);
+                    return (
+                      <div
+                        key={entry.path}
+                        className={`flex items-start gap-2 px-3 py-3 ${
+                          checked[entry.path] ? "bg-primary/[0.06]" : "bg-white"
+                        }`}
+                      >
+                        {user.paid_features ? (
+                          <label className="grid h-10 w-8 shrink-0 place-items-center">
+                            <input
+                              type="checkbox"
+                              checked={Boolean(checked[entry.path])}
+                              aria-label={`选择 ${entry.name}`}
+                              onChange={() => toggleCheck(entry)}
+                              className="h-4 w-4 rounded accent-primary"
+                            />
+                          </label>
+                        ) : null}
+
+                        <div className="min-w-0 flex-1">
+                          {isRenaming ? (
+                            <div className="space-y-2 py-0.5">
+                              <input
+                                autoFocus
+                                value={renameValue}
+                                aria-label={`${linkedRename ? "关联重命名" : "重命名"} ${entry.name}`}
+                                disabled={busyPath === entry.path}
+                                onChange={(event) => setRenameValue(event.target.value)}
+                                onKeyDown={(event) => {
+                                  if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                                    event.preventDefault();
+                                    void confirmRename();
+                                  } else if (event.key === "Escape") {
+                                    event.preventDefault();
+                                    cancelRename();
+                                  }
+                                }}
+                                className={`h-9 w-full rounded-lg border bg-white px-2.5 text-sm font-medium text-[#1f2430] outline-none ${
+                                  linkedRename ? "border-[#6941c6]" : "border-primary"
+                                }`}
+                              />
+                              <div className="flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  disabled={busyPath === entry.path}
+                                  onClick={() => void confirmRename()}
+                                  className="h-8 rounded-lg bg-primary px-3 text-xs font-semibold text-white disabled:opacity-50"
+                                >
+                                  保存
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={busyPath === entry.path}
+                                  onClick={cancelRename}
+                                  className="h-8 rounded-lg border border-line bg-white px-3 text-xs font-semibold text-ink/70"
+                                >
+                                  取消
+                                </button>
+                              </div>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (entry.is_dir) openDirectory(entry.path, entry.name);
+                                else setMobileActionEntry(entry);
+                              }}
+                              className="flex w-full items-start gap-2.5 py-0.5 text-left"
+                            >
+                              <span className="mt-0.5 shrink-0">{entry.is_dir ? <FolderIcon /> : <FileIcon />}</span>
+                              <span className="min-w-0 flex-1">
+                                <span className="flex items-center gap-1.5">
+                                  <span className="line-clamp-2 break-all text-sm font-semibold leading-5 text-[#1f2430]">
+                                    {entry.name}
+                                  </span>
+                                  {isBusy ? <Spinner /> : null}
+                                </span>
+                                <span className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[#667085]">
+                                  <span
+                                    className={`inline-flex rounded px-1.5 py-0.2 text-[11px] ${
+                                      entry.is_dir ? "bg-[#fff4e8] text-[#f97316]" : "bg-[#f2f4f7] text-[#667085]"
+                                    }`}
+                                  >
+                                    {fileKind(entry)}
+                                  </span>
+                                  {!entry.is_dir ? (
+                                    <span className="tabular-nums">{formatEntrySize(entry)}</span>
+                                  ) : null}
+                                  {entry.modified_at ? (
+                                    <span className="tabular-nums">{formatStamp(entry.modified_at)}</span>
+                                  ) : null}
+                                </span>
+                                {activeSearch && entry.location ? (
+                                  <span className="mt-0.5 block truncate text-[11px] text-[#98a2b3]">
+                                    {entry.location}
+                                  </span>
+                                ) : null}
+                              </span>
+                            </button>
+                          )}
+                        </div>
+
+                        {!isRenaming ? (
+                          <button
+                            type="button"
+                            aria-label={`操作 ${entry.name}`}
+                            onClick={() => setMobileActionEntry(entry)}
+                            className="grid h-9 w-9 shrink-0 place-items-center rounded-xl text-[#667085] active:bg-muted"
+                          >
+                            <MoreIcon />
+                          </button>
+                        ) : null}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+
+              {/* Desktop file table */}
+              <div className="hidden md:block">
+                <table className="w-full table-fixed text-left text-sm">
               <thead className="sticky top-0 z-10 bg-[#f7f8fa] text-xs text-[#98a2b3]">
                 <tr>
                   {user.paid_features ? (
@@ -1197,8 +1715,30 @@ export default function TransferPage({ user }: { user: User }) {
                       </span>
                     </button>
                   </th>
-                  <th className="w-52 px-3 py-3 font-medium">操作</th>
+                  <th className="w-60 px-3 py-3 font-medium">操作</th>
                   <th className="w-36 px-3 py-3 font-medium">类型</th>
+                  <th
+                    className="w-28 px-3 py-3 font-medium"
+                    aria-sort={tableSort?.key === "size" ? (tableSort.dir === "asc" ? "ascending" : "descending") : "none"}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTableSort((current) =>
+                          current?.key === "size"
+                            ? { key: "size", dir: current.dir === "asc" ? "desc" : "asc" }
+                            : { key: "size", dir: "asc" },
+                        );
+                        setPage(1);
+                      }}
+                      className={`inline-flex items-center gap-1 ${tableSort?.key === "size" ? "text-[#344054]" : "hover:text-[#667085]"}`}
+                    >
+                      大小
+                      <span className="w-3 text-[10px]" aria-hidden="true">
+                        {tableSort?.key === "size" ? (tableSort.dir === "asc" ? "↑" : "↓") : "↕"}
+                      </span>
+                    </button>
+                  </th>
                   <th className="hidden w-40 px-3 py-3 font-medium md:table-cell" aria-sort={tableSort?.key === "created" ? (tableSort.dir === "asc" ? "ascending" : "descending") : "none"}>
                     <button
                       type="button"
@@ -1243,14 +1783,14 @@ export default function TransferPage({ user }: { user: User }) {
                 {loading ? (
                   <tr>
                     <td colSpan={columnCount} className="px-5 py-10 text-[#98a2b3]">
-                      正在读取目录
+                      {recursiveSearch && activeSearch ? "正在搜索当前目录及子目录…" : "正在读取目录"}
                     </td>
                   </tr>
                 ) : null}
                 {!loading && visible.length === 0 ? (
                   <tr>
                     <td colSpan={columnCount} className="px-5 py-10 text-[#98a2b3]">
-                      这个目录是空的。双击文件夹可以进入下一级。
+                      {activeSearch ? `未找到包含「${activeSearch}」的文件或文件夹` : "这个目录是空的。双击文件夹可以进入下一级。"}
                     </td>
                   </tr>
                 ) : null}
@@ -1346,13 +1886,21 @@ export default function TransferPage({ user }: { user: User }) {
                                 </button>
                               </FileNameLabel>
                             )}
-                            {busyPath === entry.path ? <Spinner /> : null}
+                            {busyPath === entry.path || downloadingPaths[entry.path] ? <Spinner /> : null}
                           </span>
+                          {activeSearch && entry.location ? (
+                            <span
+                              title={entry.location}
+                              className="mt-0.5 block truncate pl-6 text-xs text-[#98a2b3]"
+                            >
+                              {entry.location}
+                            </span>
+                          ) : null}
                         </td>
                         <td className="px-3 py-3.5">
                           <span
                             className={`flex items-center gap-3 whitespace-nowrap text-sm font-medium ${
-                              selected === entry.path
+                              selected === entry.path || downloadingPaths[entry.path]
                                 ? "opacity-100"
                                 : "opacity-0 pointer-events-none group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100"
                             }`}
@@ -1372,14 +1920,14 @@ export default function TransferPage({ user }: { user: User }) {
                             <button
                               type="button"
                               className="text-primary disabled:opacity-40"
-                              disabled={busyPath === entry.path}
+                              disabled={busyPath === entry.path || Boolean(downloadingPaths[entry.path])}
                               onClick={(event) => {
                                 event.stopPropagation();
                                 void downloadEntry(entry);
                               }}
                               onDoubleClick={(event) => event.stopPropagation()}
                             >
-                              下载
+                              {downloadingPaths[entry.path] ? "准备中…" : "下载"}
                             </button>
                             <button
                               type="button"
@@ -1398,19 +1946,44 @@ export default function TransferPage({ user }: { user: User }) {
                             >
                               重命名
                             </button>
+                            <button
+                              type="button"
+                              className="text-[#0284c7] disabled:opacity-40"
+                              disabled={busyPath === entry.path || movePending}
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                setError("");
+                                setMoveError("");
+                                setMoveTargets([entry]);
+                              }}
+                              onDoubleClick={(event) => event.stopPropagation()}
+                            >
+                              移动
+                            </button>
                             <span className="relative z-20" onDoubleClick={(event) => event.stopPropagation()}>
                               <span className="group/more relative inline-flex">
                                 <button
                                   type="button"
                                   aria-label="更多"
                                   title="更多"
-                                  className="grid h-7 w-7 place-items-center rounded-md text-[#667085] hover:bg-[#e8f3ff] hover:text-[#2f6fed] group-hover/more:bg-[#e8f3ff] group-hover/more:text-[#2f6fed]"
-                                  onClick={(event) => event.stopPropagation()}
-                                  onMouseDown={(event) => event.preventDefault()}
+                                  aria-expanded={openMorePath === entry.path}
+                                  className={`grid h-7 w-7 place-items-center rounded-md text-[#667085] hover:bg-[#e8f3ff] hover:text-[#2f6fed] group-hover/more:bg-[#e8f3ff] group-hover/more:text-[#2f6fed] ${
+                                    openMorePath === entry.path ? "bg-[#e8f3ff] text-[#2f6fed]" : ""
+                                  }`}
+                                  onClick={(event) => {
+                                    event.stopPropagation();
+                                    setOpenMorePath((current) => (current === entry.path ? null : entry.path));
+                                  }}
                                 >
                                   <MoreIcon />
                                 </button>
-                                <span className="invisible absolute right-0 top-full z-30 pt-1 opacity-0 group-hover/more:visible group-hover/more:opacity-100 group-focus-within/more:visible group-focus-within/more:opacity-100">
+                                <span
+                                  className={`absolute right-0 top-full z-30 pt-1 ${
+                                    openMorePath === entry.path
+                                      ? "visible opacity-100"
+                                      : "invisible opacity-0 group-hover/more:visible group-hover/more:opacity-100 group-focus-within/more:visible group-focus-within/more:opacity-100"
+                                  }`}
+                                >
                                   <span className="block min-w-[7.5rem] rounded-xl border border-line bg-white py-1 shadow-lg">
                                     <button
                                       type="button"
@@ -1483,6 +2056,9 @@ export default function TransferPage({ user }: { user: User }) {
                             {fileKind(entry)}
                           </span>
                         </td>
+                        <td className="w-28 whitespace-nowrap px-3 py-3.5 tabular-nums text-[#667085]">
+                          {formatEntrySize(entry)}
+                        </td>
                         <td className="hidden px-3 py-3.5 text-[#667085] md:table-cell">{formatStamp(entry.created_at)}</td>
                         <td className="hidden px-3 py-3.5 text-[#667085] md:table-cell">{formatStamp(entry.modified_at)}</td>
                       </tr>
@@ -1490,6 +2066,8 @@ export default function TransferPage({ user }: { user: User }) {
                   : null}
               </tbody>
             </table>
+              </div>
+            </>
           )}
         </div>
         {account !== null && canBrowse ? (
@@ -1505,6 +2083,184 @@ export default function TransferPage({ user }: { user: User }) {
           />
         ) : null}
       </section>
+
+      {mobileActionEntry ? (
+        <div
+          className="fixed inset-0 z-50 flex items-end bg-ink/45 backdrop-blur-[2px] md:hidden"
+          role="presentation"
+          onClick={() => setMobileActionEntry(null)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="文件操作"
+            className="w-full rounded-t-2xl bg-white pb-[env(safe-area-inset-bottom)] shadow-2xl"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="flex items-start gap-2.5 border-b border-line px-4 py-3.5">
+              <span className="mt-0.5 shrink-0">
+                {mobileActionEntry.is_dir ? <FolderIcon /> : <FileIcon />}
+              </span>
+              <div className="min-w-0 flex-1">
+                <p className="line-clamp-2 break-all text-sm font-bold text-ink">{mobileActionEntry.name}</p>
+                <p className="mt-0.5 text-xs text-ink/50">
+                  {fileKind(mobileActionEntry)}
+                  {!mobileActionEntry.is_dir ? ` · ${formatEntrySize(mobileActionEntry)}` : ""}
+                  {mobileActionEntry.modified_at ? ` · ${formatStamp(mobileActionEntry.modified_at)}` : ""}
+                </p>
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-2 p-4">
+              {mobileActionEntry.is_dir ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = mobileActionEntry;
+                    setMobileActionEntry(null);
+                    openDirectory(target.path, target.name);
+                  }}
+                  className="col-span-2 flex h-11 items-center justify-center rounded-xl bg-primary text-sm font-bold text-white"
+                >
+                  打开目录
+                </button>
+              ) : null}
+              <button
+                type="button"
+                disabled={busyPath === mobileActionEntry.path}
+                onClick={() => {
+                  const target = mobileActionEntry;
+                  setMobileActionEntry(null);
+                  void shareEntry(target);
+                }}
+                className="flex h-11 items-center justify-center rounded-xl border border-line bg-[#fafcfb] text-sm font-semibold text-[#12b76a] active:bg-muted disabled:opacity-45"
+              >
+                分享
+              </button>
+              <button
+                type="button"
+                disabled={busyPath === mobileActionEntry.path || Boolean(downloadingPaths[mobileActionEntry.path])}
+                onClick={() => {
+                  const target = mobileActionEntry;
+                  setMobileActionEntry(null);
+                  void downloadEntry(target);
+                }}
+                className="flex h-11 items-center justify-center rounded-xl border border-line bg-[#fafcfb] text-sm font-semibold text-primary active:bg-muted disabled:opacity-45"
+              >
+                {downloadingPaths[mobileActionEntry.path] ? "准备中…" : "下载"}
+              </button>
+              <button
+                type="button"
+                disabled={busyPath === mobileActionEntry.path}
+                onClick={() => {
+                  const target = mobileActionEntry;
+                  setMobileActionEntry(null);
+                  setError("");
+                  setNotice("");
+                  setLinkedRename(false);
+                  setRenameValue(target.name);
+                  setRenameTarget(target);
+                }}
+                className="flex h-11 items-center justify-center rounded-xl border border-line bg-[#fafcfb] text-sm font-semibold text-[#f79009] active:bg-muted disabled:opacity-45"
+              >
+                重命名
+              </button>
+              <button
+                type="button"
+                disabled={busyPath === mobileActionEntry.path || movePending}
+                onClick={() => {
+                  const target = mobileActionEntry;
+                  setMobileActionEntry(null);
+                  setError("");
+                  setMoveError("");
+                  setMoveTargets([target]);
+                }}
+                className="flex h-11 items-center justify-center rounded-xl border border-line bg-[#fafcfb] text-sm font-semibold text-[#0284c7] active:bg-muted disabled:opacity-45"
+              >
+                移动
+              </button>
+              <button
+                type="button"
+                disabled={busyPath === mobileActionEntry.path}
+                onClick={() => {
+                  const target = mobileActionEntry;
+                  setMobileActionEntry(null);
+                  setCopyError("");
+                  setCopyFailures([]);
+                  setCopyTarget(target);
+                }}
+                className="flex h-11 items-center justify-center rounded-xl border border-line bg-[#fafcfb] text-sm font-semibold text-[#0e7490] active:bg-muted disabled:opacity-45"
+              >
+                复制到
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const target = mobileActionEntry;
+                  setMobileActionEntry(null);
+                  void copyName(target.name);
+                }}
+                className="flex h-11 items-center justify-center rounded-xl border border-line bg-[#fafcfb] text-sm font-semibold text-ink/80 active:bg-muted"
+              >
+                复制名称
+              </button>
+              {mobileActionEntry.is_dir ? (
+                <button
+                  type="button"
+                  disabled={!canBrowse || busyPath === mobileActionEntry.path}
+                  onClick={() => {
+                    const target = mobileActionEntry;
+                    setMobileActionEntry(null);
+                    setUploadChooserDest(target.path);
+                  }}
+                  className="flex h-11 items-center justify-center rounded-xl border border-line bg-[#fafcfb] text-sm font-semibold text-[#0e7490] active:bg-muted disabled:opacity-45"
+                >
+                  上传到此
+                </button>
+              ) : null}
+              {onPrimaryLinkedDir && mobileActionEntry.is_dir ? (
+                <button
+                  type="button"
+                  disabled={busyPath === mobileActionEntry.path}
+                  onClick={() => {
+                    const target = mobileActionEntry;
+                    setMobileActionEntry(null);
+                    setError("");
+                    setNotice("");
+                    setLinkedRename(true);
+                    setRenameValue(target.name);
+                    setRenameTarget(target);
+                  }}
+                  className="flex h-11 items-center justify-center rounded-xl border border-line bg-[#fafcfb] text-sm font-semibold text-[#6941c6] active:bg-muted disabled:opacity-45"
+                >
+                  关联重命名
+                </button>
+              ) : null}
+              <button
+                type="button"
+                disabled={busyPath === mobileActionEntry.path}
+                onClick={() => {
+                  const target = mobileActionEntry;
+                  setMobileActionEntry(null);
+                  setError("");
+                  setDeleteTarget(target);
+                }}
+                className="col-span-2 flex h-11 items-center justify-center rounded-xl border border-red-200 bg-red-50/70 text-sm font-semibold text-danger active:bg-red-100 disabled:opacity-45"
+              >
+                删除
+              </button>
+            </div>
+            <div className="border-t border-line px-4 py-2.5">
+              <button
+                type="button"
+                onClick={() => setMobileActionEntry(null)}
+                className="flex h-10 w-full items-center justify-center rounded-xl bg-muted text-sm font-semibold text-ink/75"
+              >
+                取消
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
 
       {composer ? (
         <div className="fixed inset-0 z-20 grid place-items-center bg-[#101828]/40 px-4 py-6" onClick={() => setComposer(false)}>
@@ -1688,6 +2444,67 @@ export default function TransferPage({ user }: { user: User }) {
           }}
           onCreated={() => setReloadKey((value) => value + 1)}
         />
+      ) : null}
+      {riskVerify ? (
+        <div
+          className="fixed inset-0 z-40 grid place-items-center bg-[#101828]/40 px-4"
+          onClick={() => {
+            if (!riskSending && !riskChecking) setRiskVerify(null);
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="risk-verify-title"
+            className="w-full max-w-md rounded-2xl bg-white p-6 border border-line"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <h2 id="risk-verify-title" className="text-lg font-semibold text-[#1f2430]">
+              百度安全验证
+            </h2>
+            <p className="mt-3 text-sm leading-6 text-[#667085]">
+              {riskVerify.detail.message}。验证码将发送到{" "}
+              {riskVerify.detail.channels.sms || "已绑定手机号"}。
+            </p>
+            <div className="mt-4 flex gap-2">
+              <input
+                value={riskCode}
+                onChange={(event) => setRiskCode(event.target.value)}
+                placeholder="请输入短信验证码"
+                className="h-10 flex-1 rounded-xl border border-line px-3 text-sm outline-none focus:border-[#2f6bff]"
+                disabled={riskChecking}
+              />
+              <button
+                type="button"
+                disabled={riskSending || riskChecking}
+                onClick={() => void sendRiskCode()}
+                className="h-10 shrink-0 rounded-xl border border-line px-3 text-sm text-[#344054] disabled:opacity-50"
+              >
+                {riskSending ? "发送中" : riskSent ? "重新发送" : "发送验证码"}
+              </button>
+            </div>
+            {riskError ? <p className="alert mt-3">{riskError}</p> : null}
+            <div className="mt-5 flex justify-end gap-3">
+              <button
+                type="button"
+                disabled={riskSending || riskChecking}
+                onClick={() => setRiskVerify(null)}
+                className="h-10 rounded-xl px-4 text-sm text-[#667085] disabled:opacity-40"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={riskSending || riskChecking || !riskCode.trim()}
+                onClick={() => void submitRiskVerify()}
+                className="inline-flex h-10 items-center gap-2 rounded-xl bg-[#2f6bff] px-4 text-sm font-medium text-white disabled:opacity-50"
+              >
+                {riskChecking ? <Spinner light /> : null}
+                {riskChecking ? "验证中" : "完成验证"}
+              </button>
+            </div>
+          </div>
+        </div>
       ) : null}
       {deleteTarget ? (
         <div
@@ -2147,6 +2964,46 @@ export default function TransferPage({ user }: { user: User }) {
             setCopyFailures([]);
           }}
           onConfirm={(targets) => void submitCopyTo(targets)}
+        />
+      ) : null}
+      {moveTargets.length > 0 && accountId !== null ? (
+        <MoveToPicker
+          accountId={accountId}
+          mode="move"
+          sourcePaths={moveTargets.map((item) => item.path)}
+          sourceLabel={moveTargets.length === 1 ? `「${moveTargets[0].name}」` : `已选的 ${moveTargets.length} 项`}
+          sourceDir={directory}
+          initialTrail={usesFileId(account?.provider) ? trail : undefined}
+          pending={movePending}
+          error={moveError}
+          onCancel={() => {
+            if (movePending) return;
+            setMoveTargets([]);
+            setMoveError("");
+          }}
+          onConfirm={(dest) => void submitMoveTo(dest)}
+          onCreated={() => setReloadKey((value) => value + 1)}
+        />
+      ) : null}
+      {batchCopyTargets.length > 0 && accountId !== null ? (
+        <MoveToPicker
+          accountId={accountId}
+          mode="copy"
+          sourcePaths={batchCopyTargets.map((item) => item.path)}
+          sourceLabel={batchCopyTargets.length === 1 ? `「${batchCopyTargets[0].name}」` : `已选的 ${batchCopyTargets.length} 项`}
+          sourceDir={directory}
+          initialTrail={usesFileId(account?.provider) ? trail : undefined}
+          pending={batchCopyPending}
+          error={batchCopyError}
+          failures={batchCopyFailures}
+          onCancel={() => {
+            if (batchCopyPending) return;
+            setBatchCopyTargets([]);
+            setBatchCopyError("");
+            setBatchCopyFailures([]);
+          }}
+          onConfirm={(dest) => void submitBatchCopyTo(dest)}
+          onCreated={() => setReloadKey((value) => value + 1)}
         />
       ) : null}
       {toast ? (

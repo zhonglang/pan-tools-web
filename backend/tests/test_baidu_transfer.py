@@ -4,7 +4,17 @@ import httpx
 import pytest
 
 from app.pans.baidu import BaiduAdapter
-from app.pans.errors import DuplicateName, InvalidLink, LoginRejected, NotAFile, PathNotFound, RateLimited, TransferFailed, WrongPassword
+from app.pans.errors import (
+    DuplicateName,
+    InvalidLink,
+    LoginRejected,
+    NotAFile,
+    PathNotFound,
+    RateLimited,
+    RiskVerifyRequired,
+    TransferFailed,
+    WrongPassword,
+)
 
 COOKIE = "BDUSS=super-secret-cookie-value"
 
@@ -263,14 +273,116 @@ def test_baidu_delete_many_sends_all_paths_once():
         if "gettemplatevariable" in url:
             return httpx.Response(200, json={"errno": 0, "result": {"bdstoken": "bd-token"}})
         if "filemanager" in url and request.url.params["opera"] == "delete":
+            assert request.url.params.get("async") == "2"
             form = parse_qs(request.content.decode())
             seen["filelist"] = json.loads(form["filelist"][0])
-            return httpx.Response(200, json={"errno": 0})
+            return httpx.Response(200, json={"errno": 0, "taskid": 99})
+        if "taskquery" in url:
+            assert request.url.params.get("taskid") == "99"
+            return httpx.Response(
+                200, json={"errno": 0, "task_errno": 0, "status": "success"}
+            )
         raise AssertionError(url)
 
     adapter = BaiduAdapter(httpx.Client(transport=httpx.MockTransport(handler)))
     adapter.delete_many(COOKIE, ["/a.txt", "/文件夹", "/b.txt"])
     assert seen["filelist"] == ["/a.txt", "/文件夹", "/b.txt"]
+
+
+def test_baidu_delete_polls_until_task_success():
+    statuses = iter(["pending", "running", "success"])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "gettemplatevariable" in url:
+            return httpx.Response(200, json={"errno": 0, "result": {"bdstoken": "bd-token"}})
+        if "filemanager" in url:
+            return httpx.Response(200, json={"errno": 0, "info": [], "taskid": 7})
+        if "taskquery" in url:
+            return httpx.Response(
+                200,
+                json={"errno": 0, "task_errno": 0, "status": next(statuses)},
+            )
+        raise AssertionError(url)
+
+    adapter = BaiduAdapter(httpx.Client(transport=httpx.MockTransport(handler)))
+    adapter.delete(COOKIE, "/待删.txt")
+
+
+def test_baidu_delete_raises_risk_verify_on_errno_132():
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/api/gettemplatevariable"):
+            return httpx.Response(200, json={"errno": 0, "result": {"bdstoken": "bd-token"}})
+        if path.endswith("/api/filemanager"):
+            return httpx.Response(
+                200,
+                json={
+                    "errno": 132,
+                    "verify_scene": 1,
+                    "authwidget": {
+                        "saferand": "rand-1",
+                        "safesign": "sign-1",
+                        "safetpl": "filemanager",
+                    },
+                },
+            )
+        if path.endswith("/api/authwidget"):
+            assert request.url.params["method"] == "get"
+            assert request.url.params["saferand"] == "rand-1"
+            assert request.url.params["safesign"] == "sign-1"
+            seen["auth"] = True
+            return httpx.Response(
+                200,
+                json={
+                    "errno": 0,
+                    "data": {
+                        "sms": "155*****862",
+                        "email": "",
+                        "support_type": ["sms", "email"],
+                        "sms_needbind": 0,
+                        "email_needbind": 1,
+                    },
+                },
+            )
+        raise AssertionError(str(request.url))
+
+    adapter = BaiduAdapter(httpx.Client(transport=httpx.MockTransport(handler)))
+    with pytest.raises(RiskVerifyRequired) as raised:
+        adapter.delete(COOKIE, "/待删.txt")
+    assert raised.value.authwidget["saferand"] == "rand-1"
+    assert raised.value.channels["sms"] == "155*****862"
+    assert seen["auth"] is True
+
+
+def test_baidu_risk_verify_send_and_check():
+    seen = {"send": 0, "check": 0}
+    widget = {"saferand": "rand-2", "safesign": "sign-2", "safetpl": "filemanager"}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/api/gettemplatevariable"):
+            return httpx.Response(200, json={"errno": 0, "result": {"bdstoken": "bd-token"}})
+        if path.endswith("/api/authwidget"):
+            method = request.url.params["method"]
+            assert request.url.params["saferand"] == "rand-2"
+            if method == "send":
+                assert request.url.params["type"] == "sms"
+                seen["send"] += 1
+                return httpx.Response(200, json={"errno": 0})
+            if method == "check":
+                assert request.url.params["type"] == "sms"
+                assert request.url.params["vcode"] == "123456"
+                seen["check"] += 1
+                return httpx.Response(200, json={"errno": 0})
+        raise AssertionError(str(request.url))
+
+    adapter = BaiduAdapter(httpx.Client(transport=httpx.MockTransport(handler)))
+    adapter.risk_verify_send(COOKIE, widget, "sms")
+    adapter.risk_verify_check(COOKIE, widget, "123456", "sms")
+    assert seen == {"send": 1, "check": 1}
 
 
 def test_copy_uses_file_manager():
@@ -353,3 +465,121 @@ def test_download_url_rejects_an_outside_host():
     adapter = BaiduAdapter(httpx.Client(transport=httpx.MockTransport(handler)))
     with pytest.raises(TransferFailed):
         adapter.open_download(COOKIE, "/说明.txt")
+
+
+def test_stream_ranged_download_does_not_buffer_first_chunk_before_returning():
+    from app.pans.baidu import stream_ranged_download
+
+    state = {"read_started": False}
+
+    class LazyStream(httpx.SyncByteStream):
+        def __iter__(self):
+            state["read_started"] = True
+            yield b"abc"
+            yield b"def"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            206,
+            stream=LazyStream(),
+            headers={"Content-Range": "bytes 0-5/6"},
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    stream = stream_ranged_download(client, "https://d.baidupcs.com/f", {})
+    assert stream.size == 6
+    assert state["read_started"] is False
+    assert b"".join(stream) == b"abcdef"
+    assert state["read_started"] is True
+
+
+def test_stream_ranged_download_prefetches_multi_chunk_in_order():
+    from app.pans.baidu import stream_ranged_download
+
+    payload = bytes(range(256)) * 100  # 25,600 bytes
+    capped_step = 4096
+    seen_ranges: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        rng = request.headers["range"]
+        seen_ranges.append(rng)
+        spec = rng.removeprefix("bytes=")
+        start_s, end_s = spec.split("-", 1)
+        start = int(start_s)
+        requested_end = int(end_s)
+        actual_end = min(requested_end, start + capped_step - 1, len(payload) - 1)
+        chunk = payload[start : actual_end + 1]
+        return httpx.Response(
+            206,
+            content=chunk,
+            headers={"Content-Range": f"bytes {start}-{actual_end}/{len(payload)}"},
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    stream = stream_ranged_download(client, "https://d.baidupcs.com/big", {})
+    assert stream.size == len(payload)
+    assembled = b"".join(stream)
+    assert assembled == payload
+    assert len(seen_ranges) >= 6
+
+
+def test_baidu_move_many_posts_move_opera_with_async():
+    from urllib.parse import parse_qs
+
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "gettemplatevariable" in url:
+            return httpx.Response(200, json={"errno": 0, "result": {"bdstoken": "bd-token"}})
+        if "filemanager" in url and request.url.params["opera"] == "move":
+            seen["async"] = request.url.params["async"]
+            form = parse_qs(request.content.decode())
+            seen["filelist"] = json.loads(form["filelist"][0])
+            return httpx.Response(200, json={"errno": 0, "taskid": 77})
+        if "taskquery" in url:
+            return httpx.Response(200, json={"errno": 0, "status": "success"})
+        raise AssertionError(url)
+
+    adapter = BaiduAdapter(httpx.Client(transport=httpx.MockTransport(handler)))
+    adapter.move_many(COOKIE, ["/源目录/甲.mp4", "/源目录/乙文件夹"], "/目标目录")
+    assert seen["async"] == "2"
+    assert seen["filelist"] == [
+        {"path": "/源目录/甲.mp4", "dest": "/目标目录", "newname": "甲.mp4"},
+        {"path": "/源目录/乙文件夹", "dest": "/目标目录", "newname": "乙文件夹"},
+    ]
+
+
+def test_baidu_search_uses_recursion_and_sets_location():
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith("/api/search")
+        seen["params"] = dict(request.url.params)
+        return httpx.Response(
+            200,
+            json={
+                "errno": 0,
+                "has_more": 0,
+                "list": [
+                    {
+                        "server_filename": "第01集.mp4",
+                        "path": "/漫剧/001/第01集.mp4",
+                        "isdir": 0,
+                        "size": 1024,
+                        "server_ctime": 1700000000,
+                        "server_mtime": 1700000100,
+                        "fs_id": 99,
+                    }
+                ],
+            },
+        )
+
+    adapter = BaiduAdapter(httpx.Client(transport=httpx.MockTransport(handler)))
+    rows = adapter.search(COOKIE, "/漫剧", "第01集")
+    assert seen["params"]["recursion"] == "1"
+    assert seen["params"]["dir"] == "/漫剧"
+    assert seen["params"]["key"] == "第01集"
+    assert len(rows) == 1
+    assert rows[0].path == "/漫剧/001/第01集.mp4"
+    assert rows[0].location == "/漫剧/001"

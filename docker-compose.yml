@@ -1,0 +1,92 @@
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-backend-common: &backend-common
+  build:
+    context: ./backend
+    dockerfile: Dockerfile
+  image: pan-tools-backend:latest
+  env_file:
+    - ${ENV_FILE:-.env}
+  environment:
+    AUTO_CREATE_TABLES: ${AUTO_CREATE_TABLES:-false}
+    PAN_DOWNLOAD_DIR: /app/downloads
+  networks:
+    - internal
+    - db_net
+  logging: *default-logging
+
+services:
+  migrate:
+    <<: *backend-common
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+
+  api:
+    <<: *backend-common
+    restart: unless-stopped
+    volumes:
+      - weibo_uploads:/app/data/weibo_uploads
+      - pan_downloads:/app/downloads
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8010/api/health', timeout=3)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  worker:
+    <<: *backend-common
+    command: ["python", "-m", "app.worker"]
+    restart: unless-stopped
+    volumes:
+      - weibo_uploads:/app/data/weibo_uploads
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      api:
+        condition: service_healthy
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    image: pan-tools-frontend:latest
+    restart: unless-stopped
+    ports:
+      - "${FRONTEND_BIND_IP:-0.0.0.0}:${FRONTEND_PORT:-8080}:80"
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - internal
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/ >/dev/null 2>&1 || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  weibo_uploads:
+  pan_downloads:
+
+networks:
+  internal:
+    driver: bridge
+  db_net:
+    name: ${DB_DOCKER_NETWORK:?请在根目录 .env 中设置 DB_DOCKER_NETWORK 为 PostgreSQL 容器所在的 Docker 网络名}
+    external: true

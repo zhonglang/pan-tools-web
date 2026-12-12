@@ -68,7 +68,58 @@ export default function AdminUsersPage() {
       />
       {error ? <p className="alert mb-4">{error}</p> : null}
       <div className="overflow-hidden rounded-2xl border border-line bg-white">
-        <div className="overflow-x-auto">
+        {/* Mobile cards */}
+        <div className="divide-y divide-line md:hidden">
+          {!loaded ? (
+            <p className="px-4 py-10 text-center text-sm text-ink/45">正在加载…</p>
+          ) : (
+            paged.rows.map((user) => (
+              <div key={user.id} className="space-y-3 p-4">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <p className="truncate text-sm font-bold text-ink">{user.email}</p>
+                    <p className="mt-0.5 text-xs text-ink/45">#{user.id} · 到期：{formatExpiry(user.plan_expires_at)}</p>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <Badge tone="ink">{user.role === "admin" ? "管理员" : "用户"}</Badge>
+                    <Badge tone={user.plan === "paid" ? "paid" : "free"}>
+                      {user.plan === "paid" ? "付费" : "免费"}
+                    </Badge>
+                  </div>
+                </div>
+                <div className="space-y-2">
+                  <input
+                    type="datetime-local"
+                    aria-label={`${user.email} 的到期时间`}
+                    value={expiry[user.id] ?? ""}
+                    onChange={(event) => setExpiry({ ...expiry, [user.id]: event.target.value })}
+                    className="h-9 w-full rounded-lg border border-line bg-white px-3 text-xs"
+                  />
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      disabled={pendingId === user.id}
+                      onClick={() => save(user, "paid")}
+                      className="h-9 rounded-lg bg-accent px-3 text-xs font-bold text-white hover:bg-[#c2410c] disabled:opacity-60"
+                    >
+                      开通付费
+                    </button>
+                    <button
+                      type="button"
+                      disabled={pendingId === user.id}
+                      onClick={() => save(user, "free")}
+                      className="h-9 rounded-lg border border-line bg-white px-3 text-xs font-semibold text-ink hover:bg-canvas"
+                    >
+                      改回免费
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+
+        <div className="hidden overflow-x-auto md:block">
           <table className="min-w-[860px] w-full text-left text-sm">
             <thead className="bg-canvas text-[12px] text-ink/50">
               <tr>

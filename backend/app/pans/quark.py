@@ -10,7 +10,7 @@ from email.utils import format_datetime
 
 import httpx
 
-from app.pans.baidu import DirEntry, stream_full_download
+from app.pans.baidu import DirEntry, search_dir_tree, stream_full_download
 from app.pans.errors import (
     DuplicateName,
     InvalidLink,
@@ -177,6 +177,73 @@ class QuarkAdapter:
                     modified_at=_seconds(item.get("updated_at")),
                 )
             )
+        return entries
+
+    def search(
+        self, cookie: str, directory: str, keyword: str, *, limit: int = 500
+    ) -> list[DirEntry]:
+        needle = keyword.strip()
+        if not needle:
+            return []
+        target_dir = directory.strip().rstrip("/") or "/"
+        if target_dir != "/":
+            return search_dir_tree(
+                lambda path: self.list_dir(cookie, path),
+                target_dir,
+                needle,
+                limit=limit,
+            )
+        entries: list[DirEntry] = []
+        seen_paths: set[str] = set()
+        page_size = min(100, max(1, limit))
+        for page in range(1, 6):
+            payload = self._get(
+                "/file/search",
+                cookie,
+                {
+                    "q": needle,
+                    "_page": page,
+                    "_size": page_size,
+                    "_fetch_total": 1,
+                    "_sort": "file_type:asc,updated_at:desc",
+                    "_is_hl": 0,
+                },
+            )
+            data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+            batch = data.get("list") or []
+            if not isinstance(batch, list) or not batch:
+                break
+            for item in batch:
+                if not isinstance(item, dict):
+                    continue
+                fid = item.get("fid")
+                name = item.get("file_name")
+                if not isinstance(fid, str) or not fid or not isinstance(name, str):
+                    continue
+                path = f"/{fid}"
+                if path in seen_paths:
+                    continue
+                seen_paths.add(path)
+                is_dir = item.get("file_type") == 0 or bool(item.get("dir"))
+                size = item.get("size")
+                entries.append(
+                    DirEntry(
+                        name=name,
+                        path=path,
+                        is_dir=is_dir,
+                        size=size if isinstance(size, int) and not is_dir else None,
+                        created_at=_seconds(item.get("created_at")),
+                        modified_at=_seconds(
+                            item.get("updated_at") or item.get("last_update_at")
+                        ),
+                        fs_id=None,
+                        location="全部文件",
+                    )
+                )
+                if len(entries) >= limit:
+                    return entries
+            if len(batch) < page_size:
+                break
         return entries
 
     def create_dir(self, cookie: str, directory: str, name: str) -> DirEntry:
@@ -447,6 +514,43 @@ class QuarkAdapter:
         item = newcomers[0]
         if item.name != new_name:
             self.rename(cookie, item.path, new_name)
+
+    def move(
+        self,
+        cookie: str,
+        path: str,
+        dest: str,
+        *,
+        sleeper: Callable[[float], None] | None = None,
+    ) -> None:
+        self.move_many(cookie, [path], dest, sleeper=sleeper)
+
+    def move_many(
+        self,
+        cookie: str,
+        paths: list[str],
+        dest: str,
+        *,
+        sleeper: Callable[[float], None] | None = None,
+    ) -> None:
+        targets = [_fid(path) for path in paths if path]
+        if not targets:
+            return
+        wait = sleeper or time.sleep
+        moved = self._post(
+            "/file/move",
+            cookie,
+            {
+                "action_type": 1,
+                "to_pdir_fid": _fid(dest),
+                "filelist": targets,
+                "exclude_fids": [],
+            },
+        )
+        data = moved.get("data") if isinstance(moved.get("data"), dict) else {}
+        task_id = data.get("task_id")
+        if isinstance(task_id, str) and task_id:
+            self._wait_task(cookie, task_id, wait)
 
     def transfer_share(
         self,

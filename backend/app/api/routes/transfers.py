@@ -37,11 +37,16 @@ from app.pans.errors import (
     LoginRejected,
     NotAFile,
     PathNotFound,
+    RateLimited,
+    RiskVerifyRequired,
     TransferFailed,
 )
 from app.services.zip_stream import stored_zip_size
 from app.services.quota import QuotaRejected, reserve_transfers
 from app.schemas import (
+    BaiduRiskVerifyCheckIn,
+    BaiduRiskVerifySendIn,
+    CopyBatchIn,
     CopyIn,
     CopyOut,
     CopyTargetResultOut,
@@ -53,15 +58,23 @@ from app.schemas import (
     JobItemOut,
     JobOut,
     JobSummaryOut,
+    MoveIn,
     OkOut,
     RenameIn,
+    SearchEntryOut,
     ShareIn,
     ShareOut,
     TransferIn,
     UploadTaskOut,
 )
 from app.schemas.linked_rename import LinkedRenameIn, LinkedRenameOut
-from app.services.copying import MAX_RENAME_ATTEMPTS, next_copy_name, validate_targets
+from app.services.copying import (
+    MAX_RENAME_ATTEMPTS,
+    is_self_or_descendant,
+    next_copy_name,
+    parent_of,
+    validate_targets,
+)
 from app.services.linked_rename import linked_rename, list_members
 from app.services.transfers import clean_directory_label, normalize_directory
 
@@ -72,9 +85,25 @@ def pan_client(request: Request) -> httpx.Client:
     existing = getattr(request.app.state, "pan_http_client", None)
     if existing is not None:
         return existing
-    client = httpx.Client()
+    client = httpx.Client(
+        limits=httpx.Limits(max_connections=200, max_keepalive_connections=50)
+    )
     request.app.state.pan_http_client = client
     return client
+
+
+def risk_verify_detail(exc: RiskVerifyRequired) -> dict:
+    return {
+        "code": "baidu_risk_verify",
+        "message": exc.message,
+        "authwidget": exc.authwidget,
+        "channels": exc.channels,
+    }
+
+
+def transfer_failed_detail(exc: TransferFailed, fallback: str) -> str:
+    text = str(exc).strip()
+    return text if text and text != "TransferFailed" else fallback
 
 
 def relogin(provider: str) -> str:
@@ -193,6 +222,60 @@ def list_files(
     ]
 
 
+@router.get("/api/accounts/{account_id}/files/search", response_model=list[SearchEntryOut])
+def search_files(
+    account_id: int,
+    request: Request,
+    q: str,
+    dir: str = "/",
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_db),
+):
+    account = owned_drive(session, user, account_id, allow_expired=True)
+    keyword = q.strip()
+    if not keyword:
+        return []
+    try:
+        directory = normalize_directory(dir)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="目标目录无效") from exc
+    cookie = decrypt_cookie(account.cookie_ciphertext, get_settings().cookie_fernet_key)
+    adapter = adapter_for(account.provider, pan_client(request))
+    try:
+        entries = adapter.search(cookie, directory, keyword)
+        persist_warmed(session, account, cookie, adapter)
+        if account.status != "valid":
+            account.status = "valid"
+            account.updated_at = now_utc()
+            session.commit()
+    except LoginRejected as exc:
+        account.status = "expired"
+        account.updated_at = now_utc()
+        session.commit()
+        raise HTTPException(status_code=422, detail=relogin(account.provider)) from exc
+    except PathNotFound as exc:
+        raise HTTPException(status_code=422, detail="目标目录不存在") from exc
+    except RateLimited as exc:
+        raise HTTPException(status_code=422, detail="搜索过于频繁，请稍后再试") from exc
+    except TransferFailed as exc:
+        raise HTTPException(
+            status_code=422, detail=transfer_failed_detail(exc, "搜索失败")
+        ) from exc
+    return [
+        SearchEntryOut(
+            name=entry.name,
+            path=entry.path,
+            is_dir=entry.is_dir,
+            size=entry.size,
+            created_at=entry.created_at,
+            modified_at=entry.modified_at,
+            fs_id=entry.fs_id,
+            location=entry.location,
+        )
+        for entry in entries
+    ]
+
+
 def folder_path(directory: str, name: str) -> str:
     cleaned = name.strip()
     if not cleaned or cleaned in {".", ".."} or "/" in cleaned or "\\" in cleaned:
@@ -296,13 +379,17 @@ def rename_file(
         raise HTTPException(status_code=422, detail="已有同名文件") from exc
     except PathNotFound as exc:
         raise HTTPException(status_code=422, detail="文件不存在") from exc
+    except RiskVerifyRequired as exc:
+        raise HTTPException(status_code=422, detail=risk_verify_detail(exc)) from exc
     except LoginRejected as exc:
         account.status = "expired"
         account.updated_at = now_utc()
         session.commit()
         raise HTTPException(status_code=422, detail=relogin(account.provider)) from exc
     except TransferFailed as exc:
-        raise HTTPException(status_code=422, detail="重命名失败") from exc
+        raise HTTPException(
+            status_code=422, detail=transfer_failed_detail(exc, "重命名失败")
+        ) from exc
     return OkOut()
 
 
@@ -443,13 +530,17 @@ def delete_file(
         persist_warmed(session, account, cookie, adapter)
     except PathNotFound as exc:
         raise HTTPException(status_code=422, detail="文件不存在") from exc
+    except RiskVerifyRequired as exc:
+        raise HTTPException(status_code=422, detail=risk_verify_detail(exc)) from exc
     except LoginRejected as exc:
         account.status = "expired"
         account.updated_at = now_utc()
         session.commit()
         raise HTTPException(status_code=422, detail=relogin(account.provider)) from exc
     except TransferFailed as exc:
-        raise HTTPException(status_code=422, detail="删除失败") from exc
+        raise HTTPException(
+            status_code=422, detail=transfer_failed_detail(exc, "删除失败")
+        ) from exc
     return OkOut()
 
 
@@ -469,13 +560,78 @@ def delete_files(
         persist_warmed(session, account, cookie, adapter)
     except PathNotFound as exc:
         raise HTTPException(status_code=422, detail="文件不存在") from exc
+    except RiskVerifyRequired as exc:
+        raise HTTPException(status_code=422, detail=risk_verify_detail(exc)) from exc
     except LoginRejected as exc:
         account.status = "expired"
         account.updated_at = now_utc()
         session.commit()
         raise HTTPException(status_code=422, detail=relogin(account.provider)) from exc
     except TransferFailed as exc:
-        raise HTTPException(status_code=422, detail="删除失败") from exc
+        raise HTTPException(
+            status_code=422, detail=transfer_failed_detail(exc, "删除失败")
+        ) from exc
+    return OkOut()
+
+
+@router.post("/api/accounts/{account_id}/baidu/risk-verify/send", response_model=OkOut)
+def send_baidu_risk_verify(
+    account_id: int,
+    body: BaiduRiskVerifySendIn,
+    request: Request,
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_db),
+):
+    account = owned_baidu(session, user, account_id, allow_expired=True)
+    adapter, cookie = open_adapter(session, account, request)
+    if not isinstance(adapter, BaiduAdapter):
+        raise HTTPException(status_code=422, detail="仅支持百度网盘")
+    try:
+        adapter.risk_verify_send(
+            cookie, body.authwidget.model_dump(), verify_type=body.type
+        )
+        persist_warmed(session, account, cookie, adapter)
+    except LoginRejected as exc:
+        account.status = "expired"
+        account.updated_at = now_utc()
+        session.commit()
+        raise HTTPException(status_code=422, detail=relogin(account.provider)) from exc
+    except TransferFailed as exc:
+        raise HTTPException(
+            status_code=422, detail=transfer_failed_detail(exc, "验证码发送失败")
+        ) from exc
+    return OkOut()
+
+
+@router.post("/api/accounts/{account_id}/baidu/risk-verify/check", response_model=OkOut)
+def check_baidu_risk_verify(
+    account_id: int,
+    body: BaiduRiskVerifyCheckIn,
+    request: Request,
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_db),
+):
+    account = owned_baidu(session, user, account_id, allow_expired=True)
+    adapter, cookie = open_adapter(session, account, request)
+    if not isinstance(adapter, BaiduAdapter):
+        raise HTTPException(status_code=422, detail="仅支持百度网盘")
+    try:
+        adapter.risk_verify_check(
+            cookie,
+            body.authwidget.model_dump(),
+            body.vcode,
+            verify_type=body.type,
+        )
+        persist_warmed(session, account, cookie, adapter)
+    except LoginRejected as exc:
+        account.status = "expired"
+        account.updated_at = now_utc()
+        session.commit()
+        raise HTTPException(status_code=422, detail=relogin(account.provider)) from exc
+    except TransferFailed as exc:
+        raise HTTPException(
+            status_code=422, detail=transfer_failed_detail(exc, "安全验证失败")
+        ) from exc
     return OkOut()
 
 
@@ -541,6 +697,141 @@ def copy_files(
         failed=sum(1 for row in results if not row.ok),
         results=results,
     )
+
+
+@router.post("/api/accounts/{account_id}/files/copy-batch", response_model=CopyOut)
+def copy_files_batch(
+    account_id: int,
+    body: CopyBatchIn,
+    request: Request,
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_db),
+):
+    account = owned_drive(session, user, account_id, allow_expired=True)
+    try:
+        dest = normalize_directory(body.dest).rstrip("/") or "/"
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    items: list[tuple[str, str, bool]] = []
+    seen_paths: set[str] = set()
+    for raw in body.items:
+        source = require_child_path(raw.path)
+        if source in seen_paths:
+            continue
+        seen_paths.add(source)
+        name = clean_name(raw.name)
+        if is_self_or_descendant(source, dest):
+            raise HTTPException(status_code=422, detail="不能复制到自身或子目录")
+        items.append((source, name, raw.is_dir))
+    adapter, cookie = open_adapter(session, account, request)
+    results: list[CopyTargetResultOut] = []
+    expired = False
+    for source, name, is_dir in items:
+        if expired:
+            results.append(
+                CopyTargetResultOut(
+                    path=source, name=name, ok=False, error=relogin(account.provider)
+                )
+            )
+            continue
+        placed = None
+        error = None
+        for attempt in range(MAX_RENAME_ATTEMPTS):
+            candidate = next_copy_name(name, is_dir=is_dir, attempt=attempt)
+            try:
+                adapter.copy(cookie, source, dest, candidate)
+                placed = candidate
+                break
+            except DuplicateName:
+                continue
+            except RiskVerifyRequired as exc:
+                persist_warmed(session, account, cookie, adapter)
+                raise HTTPException(
+                    status_code=422, detail=risk_verify_detail(exc)
+                ) from exc
+            except LoginRejected:
+                expired = True
+                account.status = "expired"
+                account.updated_at = now_utc()
+                session.commit()
+                error = relogin(account.provider)
+                break
+            except PathNotFound:
+                error = "目录不存在"
+                break
+            except RateLimited:
+                error = "操作过于频繁，请稍后再试"
+                break
+            except TransferFailed:
+                error = "复制失败"
+                break
+        if placed is None and error is None:
+            error = "已有同名文件"
+        results.append(
+            CopyTargetResultOut(
+                path=source, name=placed or name, ok=placed is not None, error=error
+            )
+        )
+    persist_warmed(session, account, cookie, adapter)
+    return CopyOut(
+        succeeded=sum(1 for row in results if row.ok),
+        failed=sum(1 for row in results if not row.ok),
+        results=results,
+    )
+
+
+@router.post("/api/accounts/{account_id}/files/move", response_model=OkOut)
+def move_files(
+    account_id: int,
+    body: MoveIn,
+    request: Request,
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_db),
+):
+    account = owned_drive(session, user, account_id, allow_expired=True)
+    paths = list(dict.fromkeys(require_child_path(path) for path in body.paths))
+    try:
+        dest = normalize_directory(body.dest)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    dest = dest.rstrip("/") or "/"
+    source_dir: str | None = None
+    if body.source_dir is not None and body.source_dir.strip():
+        try:
+            source_dir = normalize_directory(body.source_dir).rstrip("/") or "/"
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if source_dir is not None and source_dir == dest:
+        raise HTTPException(status_code=422, detail="目标目录与当前目录相同")
+    for path in paths:
+        if is_self_or_descendant(path, dest):
+            raise HTTPException(status_code=422, detail="不能移动到自身或子目录")
+        if account.provider == "baidu" and parent_of(path) == dest:
+            raise HTTPException(status_code=422, detail="目标目录与当前目录相同")
+    adapter, cookie = open_adapter(session, account, request)
+    try:
+        adapter.move_many(cookie, paths, dest)
+        persist_warmed(session, account, cookie, adapter)
+    except DuplicateName as exc:
+        raise HTTPException(
+            status_code=422, detail="目标目录已存在同名文件或文件夹"
+        ) from exc
+    except PathNotFound as exc:
+        raise HTTPException(status_code=422, detail="文件或目标目录不存在") from exc
+    except RiskVerifyRequired as exc:
+        raise HTTPException(status_code=422, detail=risk_verify_detail(exc)) from exc
+    except LoginRejected as exc:
+        account.status = "expired"
+        account.updated_at = now_utc()
+        session.commit()
+        raise HTTPException(status_code=422, detail=relogin(account.provider)) from exc
+    except RateLimited as exc:
+        raise HTTPException(status_code=422, detail="操作过于频繁，请稍后再试") from exc
+    except TransferFailed as exc:
+        raise HTTPException(
+            status_code=422, detail=transfer_failed_detail(exc, "移动失败")
+        ) from exc
+    return OkOut()
 
 
 @router.post("/api/accounts/{account_id}/files/share", response_model=ShareOut)

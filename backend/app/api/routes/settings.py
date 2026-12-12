@@ -18,7 +18,12 @@ from app.schemas.linked_rename import (
     LinkedRenameMemberIn,
     LinkedRenameMemberOut,
 )
-from app.schemas.weibo_manju import WeiboManjuPromptIn, WeiboManjuPromptOut
+from app.schemas.weibo_manju import (
+    WeiboManjuImageSourceIn,
+    WeiboManjuImageSourceOut,
+    WeiboManjuPromptIn,
+    WeiboManjuPromptOut,
+)
 from app.services.library_sync import (
     SyncSourceDraft,
     list_sync_sources,
@@ -28,7 +33,12 @@ from app.services.linked_rename import MemberDraft, list_members, replace_member
 from app.services.membership import can_use_paid_features
 from app.services.transfers import normalize_directory
 from app.services.weibo import WeiboServiceError
-from app.services.weibo_manju import get_prompt, set_prompt
+from app.services.weibo_manju import (
+    get_image_source,
+    get_prompt,
+    set_image_source,
+    set_prompt,
+)
 
 router = APIRouter()
 _CODE = re.compile(r"^[0-9A-Za-z]{4}$")
@@ -239,6 +249,56 @@ def save_weibo_manju_prompt(
         raise HTTPException(status_code=422, detail=str(error)) from error
     session.commit()
     return WeiboManjuPromptOut(prompt=prompt)
+
+
+def _image_source_out(session: Session, row) -> WeiboManjuImageSourceOut:
+    account = get_for_user(session, row.user_id, row.account_id)
+    return WeiboManjuImageSourceOut(
+        id=row.id,
+        account_id=row.account_id,
+        directory=row.directory,
+        label=row.label,
+        provider=account.provider if account is not None else "",
+        nickname=(account.nickname or "") if account is not None else "",
+    )
+
+
+@router.get(
+    "/api/settings/weibo-manju-image-source",
+    response_model=WeiboManjuImageSourceOut | None,
+)
+def read_weibo_manju_image_source(
+    user: User = Depends(get_current_user), session: Session = Depends(get_db)
+):
+    _paid(user)
+    row = get_image_source(session, user.id)
+    if row is None:
+        return None
+    return _image_source_out(session, row)
+
+
+@router.put(
+    "/api/settings/weibo-manju-image-source",
+    response_model=WeiboManjuImageSourceOut,
+)
+def save_weibo_manju_image_source(
+    body: WeiboManjuImageSourceIn,
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_db),
+):
+    _paid(user)
+    try:
+        row = set_image_source(
+            session,
+            user.id,
+            account_id=body.account_id,
+            directory=body.directory,
+            label=body.label,
+        )
+    except WeiboServiceError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    session.commit()
+    return _image_source_out(session, row)
 
 
 @router.get("/api/settings/linked-rename", response_model=LinkedRenameConfigOut)

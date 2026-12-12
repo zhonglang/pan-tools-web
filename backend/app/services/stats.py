@@ -23,7 +23,7 @@ from app.services.transfers import EXPIRED, RETRY_DELAYS, publish
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 PAGE_SIZE = 10
-PAGE_SIZES = (10, 20, 50)
+PAGE_SIZES = (10, 20, 50, 100)
 DAILY_CLOSE = "daily-close"
 # 上海时间 [00:00, 00:02)：定时入队；此窗口内触发的同步（含手动）归属前一天
 PREVIOUS_DAY_WINDOW_END_MINUTE = 2
@@ -482,7 +482,7 @@ def _query_range_stats(
             session, account_ids, start_day, end_day, "download_total"
         ),
     }
-    series = _day_transfer_series(session, accounts, start_day, end_day)
+    series = _day_transfer_series(session, accounts, start_day, end_day, end)
     rank_total, rows = _range_rank_page(
         session, names, account_ids, start_day, end_day, end, offset, size, name_q
     )
@@ -527,18 +527,46 @@ def _empty_stats(rank: str, page: int, size: int, start, end) -> dict:
     }
 
 
+def _resolve_baseline_day(
+    session: Session, account_ids: list[int], intended, end_day
+):
+    """Prefer the intended start day; if missing, use the latest available day before end."""
+    if not account_ids:
+        return None
+    has_intended = session.scalar(
+        select(func.count())
+        .select_from(AccountStatDay)
+        .where(
+            AccountStatDay.account_id.in_(account_ids),
+            AccountStatDay.stat_date == intended,
+        )
+    )
+    if has_intended:
+        return intended
+    return session.scalar(
+        select(func.max(AccountStatDay.stat_date)).where(
+            AccountStatDay.account_id.in_(account_ids),
+            AccountStatDay.stat_date < end_day,
+        )
+    )
+
+
 def _transfer_increment_sum(
     session: Session, account_ids: list[int], start_day, end_day, end: datetime
 ) -> dict:
     """Sum each active share's transfer increment. Removed shares are left out."""
     if not account_ids:
         return {"value": None, "from": None}
+    baseline = _resolve_baseline_day(session, account_ids, start_day, end_day)
+    if baseline is None:
+        return {"value": None, "from": None}
+    # 新建链接判定仍按原开始日，避免回退后把更早创建算进「区间新建」
     after_start = datetime(
         start_day.year, start_day.month, start_day.day, tzinfo=SHANGHAI
     ) + timedelta(days=1)
     link_from = after_start.astimezone(timezone.utc)
     end_at = _aware(end)
-    before_t = _day_field_subquery(account_ids, start_day, "transfer_count")
+    before_t = _day_field_subquery(account_ids, baseline, "transfer_count")
     after_t = _day_field_subquery(account_ids, end_day, "transfer_count", upper=end)
     increment = case(
         (
@@ -566,27 +594,35 @@ def _transfer_increment_sum(
 def _day_metric_delta(
     session: Session, account_ids: list[int], start_day, end_day, field: str
 ) -> dict:
-    """Sum end−start per account that has both day rows; skip accounts missing a day."""
+    """Sum end−start per account. Missing start day falls back to latest day before end."""
     if not account_ids:
         return {"value": None, "from": None}
-    start_rows = session.scalars(
-        select(AccountStatDay).where(
-            AccountStatDay.account_id.in_(account_ids),
-            AccountStatDay.stat_date == start_day,
-        )
-    ).all()
     end_rows = session.scalars(
         select(AccountStatDay).where(
             AccountStatDay.account_id.in_(account_ids),
             AccountStatDay.stat_date == end_day,
         )
     ).all()
-    start_by = {row.account_id: row for row in start_rows}
     end_by = {row.account_id: row for row in end_rows}
+    early_rows = session.scalars(
+        select(AccountStatDay).where(
+            AccountStatDay.account_id.in_(account_ids),
+            AccountStatDay.stat_date < end_day,
+        )
+    ).all()
+    early_by: dict[int, AccountStatDay] = {}
+    for row in early_rows:
+        current = early_by.get(row.account_id)
+        if row.stat_date == start_day:
+            early_by[row.account_id] = row
+        elif current is None or (
+            current.stat_date != start_day and row.stat_date > current.stat_date
+        ):
+            early_by[row.account_id] = row
     total = 0
     seen = False
     for account_id in account_ids:
-        early = start_by.get(account_id)
+        early = early_by.get(account_id)
         late = end_by.get(account_id)
         if early is None or late is None:
             continue
@@ -600,9 +636,12 @@ def _day_metric_delta(
         return {"value": None, "from": None}
     return {"value": total, "from": None}
 
-
 def _day_transfer_series(
-    session: Session, accounts: list[PanAccount], start_day, end_day
+    session: Session,
+    accounts: list[PanAccount],
+    start_day,
+    end_day,
+    end: datetime,
 ) -> dict:
     account_ids = [account.id for account in accounts]
     days = []
@@ -632,16 +671,23 @@ def _day_transfer_series(
             return None
         return sum(values)
 
+    end_at = _aware(end)
+
+    def day_end(day) -> datetime:
+        eod = datetime(
+            day.year, day.month, day.day, 23, 59, 59, tzinfo=SHANGHAI
+        ).astimezone(timezone.utc)
+        if day == end_day:
+            return end_at if end_at < eod else eod
+        return eod
+
     totals = [total_on(day) for day in days]
     deltas: list[int | None] = []
-    previous = total_on(start_day - timedelta(days=1))
-    for value in totals:
-        if value is None or previous is None:
-            deltas.append(None)
-        else:
-            deltas.append(value - previous)
-        if value is not None:
-            previous = value
+    for day in days:
+        result = _transfer_increment_sum(
+            session, account_ids, day - timedelta(days=1), day, day_end(day)
+        )
+        deltas.append(result["value"])
     label = "合计" if len(accounts) != 1 else (accounts[0].nickname or "未命名账号")
     account_id = accounts[0].id if len(accounts) == 1 else 0
     return {
@@ -724,7 +770,12 @@ def _range_rank_page(
     ) + timedelta(days=1)
     link_from = after_start.astimezone(timezone.utc)
     end_at = _aware(end)
-    before_t = _day_field_subquery(account_ids, start_day, "transfer_count")
+    baseline = _resolve_baseline_day(session, account_ids, start_day, end_day)
+    before_t = (
+        _day_field_subquery(account_ids, baseline, "transfer_count")
+        if baseline is not None
+        else _day_field_subquery(account_ids, start_day, "transfer_count")
+    )
     after_t = _day_field_subquery(account_ids, end_day, "transfer_count", upper=end)
     after_v = _day_field_subquery(account_ids, end_day, "view_count", upper=end)
     after_d = _day_field_subquery(account_ids, end_day, "download_count", upper=end)

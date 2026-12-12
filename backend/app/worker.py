@@ -1,3 +1,4 @@
+import logging
 import time
 
 import httpx
@@ -7,6 +8,7 @@ from app.services.bootstrap import ensure_admin
 from app.core.config import get_settings
 from app.core.database import Base, make_engine, make_session_factory
 from app.core.deps import now_utc
+from app.core.logging import setup_logging
 from app.models import Job
 from app.services.shares import execute_share
 from app.services.stats import enqueue_daily_syncs, execute_sync
@@ -15,6 +17,7 @@ from app.services.transfers import execute_job, reclaim_stale
 from app.services.weibo import execute_weibo_post
 
 JOB_TYPES = ("transfer", "share", "sync", "tieba_sync", "weibo_post")
+logger = logging.getLogger(__name__)
 
 
 def run_once(session_factory, client: httpx.Client) -> bool:
@@ -39,7 +42,7 @@ def run_once(session_factory, client: httpx.Client) -> bool:
             return False
         job_id = job.id
         job_type = job.type
-        print(f"[worker] start job={job_id} type={job_type}", flush=True)
+        logger.info("job started job_id=%s type=%s", job_id, job_type)
         try:
             if job.type == "share":
                 execute_share(session, client, job, sleeper=time.sleep, now=now)
@@ -52,9 +55,11 @@ def run_once(session_factory, client: httpx.Client) -> bool:
             else:
                 execute_job(session, client, job, sleeper=time.sleep, now=now)
             session.commit()
-            print(
-                f"[worker] done job={job_id} type={job_type} status={job.status}",
-                flush=True,
+            logger.info(
+                "job finished job_id=%s type=%s status=%s",
+                job_id,
+                job_type,
+                job.status,
             )
         except Exception as error:
             session.rollback()
@@ -67,12 +72,16 @@ def run_once(session_factory, client: httpx.Client) -> bool:
                     session.commit()
             except Exception:
                 session.rollback()
-            print(f"[worker] crash job={job_id}: {error!r}", flush=True)
+                logger.exception(
+                    "job cleanup failed job_id=%s type=%s", job_id, job_type
+                )
+            logger.exception("job failed job_id=%s type=%s", job_id, job_type)
         return True
 
 
 def main() -> None:
     settings = get_settings()
+    setup_logging(settings.log_level)
     engine = make_engine(settings.database_url)
     if settings.auto_create_tables:
         Base.metadata.create_all(engine)
@@ -80,14 +89,17 @@ def main() -> None:
     with session_factory() as session:
         ensure_admin(session, settings)
     client = httpx.Client()
-    print("[worker] ready", flush=True)
+    logger.info("worker ready")
     try:
         while True:
             worked = run_once(session_factory, client)
             if not worked:
                 time.sleep(2)
+    except KeyboardInterrupt:
+        logger.info("worker shutdown requested")
     finally:
         client.close()
+        logger.info("worker stopped")
 
 
 if __name__ == "__main__":

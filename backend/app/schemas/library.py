@@ -9,8 +9,10 @@ class LibraryItemOut(BaseModel):
     latest_episode: int | None = None
     previous_episode: int | None = None
     xunlei_url: str
+    xunlei_url_backup: str = ""
     quark_url: str
     baidu_url: str
+    created_at: str | None = None
     updated_at: str | None = None
 
 

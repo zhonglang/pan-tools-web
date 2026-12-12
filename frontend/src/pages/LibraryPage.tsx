@@ -54,6 +54,11 @@ function cleanCopyName(name: string) {
     .trim();
 }
 
+/** 迅雷分享链接末尾常带无用 #，复制时去掉 */
+function shareUrlForCopy(url: string) {
+  return url.trim().replace(/#$/, "");
+}
+
 function progressCopyLine(item: LibraryItem) {
   const icon = item.finished ? "✅" : "🔥";
   const parts = [item.prefix, cleanCopyName(item.name) || "未填写名称"];
@@ -100,6 +105,94 @@ function matchesFilter(item: LibraryItem, filter: Filter) {
   return true;
 }
 
+type UpdatesMode = "today" | "yesterday";
+
+function shanghaiDateKey(value: string | Date) {
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Shanghai",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(date);
+}
+
+function shanghaiCalendarDayKey(daysAgo = 0) {
+  const todayKey = shanghaiDateKey(new Date());
+  const [year, month, day] = todayKey.split("-").map(Number);
+  if (![year, month, day].every(Number.isFinite)) return "";
+  const utc = new Date(Date.UTC(year, month - 1, day));
+  utc.setUTCDate(utc.getUTCDate() - daysAgo);
+  return utc.toISOString().slice(0, 10);
+}
+
+function dayKeyForMode(mode: UpdatesMode) {
+  return shanghaiCalendarDayKey(mode === "yesterday" ? 1 : 0);
+}
+
+function isEpisodeUpdatedOn(item: LibraryItem, dayKey: string) {
+  if (item.previous_episode == null || item.latest_episode == null) return false;
+  if (item.previous_episode === item.latest_episode) return false;
+  return shanghaiDateKey(item.updated_at || "") === dayKey;
+}
+
+function isCreatedOn(item: LibraryItem, dayKey: string) {
+  return shanghaiDateKey(item.created_at || "") === dayKey;
+}
+
+function updateRowsForDay(items: LibraryItem[], dayKey: string) {
+  return items
+    .filter((item) => isEpisodeUpdatedOn(item, dayKey) || isCreatedOn(item, dayKey))
+    .sort((left, right) => {
+      const leftKey = Number.parseInt(left.prefix, 10);
+      const rightKey = Number.parseInt(right.prefix, 10);
+      if (Number.isFinite(leftKey) && Number.isFinite(rightKey) && leftKey !== rightKey) {
+        return leftKey - rightKey;
+      }
+      return left.prefix.localeCompare(right.prefix, "zh-CN");
+    });
+}
+
+function episodeLabel(value: number | null | undefined) {
+  return value == null ? "—" : String(value);
+}
+
+function updateCopyLine(item: LibraryItem, dayKey: string) {
+  const name = cleanCopyName(item.name) || "未填写名称";
+  const title = `${item.prefix} ｜${name}`;
+  if (isEpisodeUpdatedOn(item, dayKey)) {
+    return `${title}  ${episodeLabel(item.previous_episode)} →  ${episodeLabel(item.latest_episode)}`;
+  }
+  const marks = ["新增"];
+  if (item.finished) marks.push("完结");
+  if (item.latest_episode != null) marks.push(episodeLabel(item.latest_episode));
+  return `${title}  ${marks.join("  ")}`;
+}
+
+function panCopyLines(item: LibraryItem) {
+  return (
+    [
+      ["渡", item.baidu_url],
+      ["跨", item.quark_url],
+      ["汛", item.xunlei_url],
+    ] as const
+  )
+    .map(([label, url]) => [label, shareUrlForCopy(url)] as const)
+    .filter(([, url]) => url)
+    .map(([label, url]) => `${label}：${url}`);
+}
+
+function updateAllLinksText(rows: LibraryItem[]) {
+  return rows
+    .map((item, index) => {
+      const name = cleanCopyName(item.name) || "未填写名称";
+      const links = panCopyLines(item).join("     ");
+      return links ? `${index + 1}、${name}\n${links}` : `${index + 1}、${name}`;
+    })
+    .join("\n");
+}
+
 export default function LibraryPage() {
   const [items, setItems] = useState<LibraryItem[]>([]);
   const [query, setQuery] = useState("");
@@ -129,8 +222,15 @@ export default function LibraryPage() {
   const [syncing, setSyncing] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [checkResult, setCheckResult] = useState<LibraryCheckResult | null>(null);
+  const [updatesMode, setUpdatesMode] = useState<UpdatesMode | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const toastTimer = useRef(0);
+
+  const updateDayKey = updatesMode ? dayKeyForMode(updatesMode) : "";
+  const updateRows = useMemo(
+    () => (updatesMode ? updateRowsForDay(items, updateDayKey) : []),
+    [items, updatesMode, updateDayKey],
+  );
 
   async function loadLibrary(opts?: { soft?: boolean }) {
     const soft = Boolean(opts?.soft);
@@ -150,6 +250,15 @@ export default function LibraryPage() {
   useEffect(() => {
     void loadLibrary();
   }, []);
+
+  useEffect(() => {
+    if (!updatesMode) return;
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key === "Escape") setUpdatesMode(null);
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [updatesMode]);
 
   const visible = useMemo(() => {
     const needle = loose(query.trim());
@@ -404,6 +513,22 @@ export default function LibraryPage() {
         </button>
         <button
           type="button"
+          disabled={loading}
+          onClick={() => setUpdatesMode("today")}
+          className="btn btn-secondary disabled:opacity-50"
+        >
+          今日更新
+        </button>
+        <button
+          type="button"
+          disabled={loading}
+          onClick={() => setUpdatesMode("yesterday")}
+          className="btn btn-secondary disabled:opacity-50"
+        >
+          昨日更新
+        </button>
+        <button
+          type="button"
           disabled={loading || visible.length === 0}
           onClick={() => void copyText(visible.map(progressCopyLine).join("\n"))}
           className="btn btn-secondary disabled:opacity-50"
@@ -447,13 +572,7 @@ export default function LibraryPage() {
         {visible.map((item) => {
           const count = linkCount(item);
           const editing = editingId === item.id;
-          const lines = [
-            ["渡", item.baidu_url],
-            ["跨", item.quark_url],
-            ["汛", item.xunlei_url],
-          ]
-            .filter(([, url]) => url.trim())
-            .map(([label, url]) => `${label}：${url.trim()}`);
+          const lines = panCopyLines(item);
           return (
             <article key={item.id} className="rounded-2xl border border-[#e6e8ee] bg-white px-4 py-4 shadow-[0_1px_2px_rgba(16,24,40,0.04)]">
               <div className="flex items-start gap-3">
@@ -550,7 +669,7 @@ export default function LibraryPage() {
                           key={pan.key}
                           type="button"
                           disabled={!url}
-                          onClick={() => void copyText(url)}
+                          onClick={() => void copyText(shareUrlForCopy(url))}
                           className={`h-11 rounded-xl text-sm font-semibold disabled:cursor-not-allowed ${
                             url ? pan.tone : "bg-[#f4f5f7] text-[#d0d5dd]"
                           }`}
@@ -599,6 +718,137 @@ export default function LibraryPage() {
               >
                 {deleting ? "正在删除" : "删除"}
               </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+      {updatesMode ? (
+        <div
+          className="fixed inset-0 z-30 grid place-items-center bg-[#101828]/40 px-4"
+          onClick={() => setUpdatesMode(null)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="library-updates-title"
+            className="flex max-h-[min(80dvh,40rem)] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-[#e6e8ee] bg-white"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-3 border-b border-[#e6e8ee] px-5 py-4">
+              <h2 id="library-updates-title" className="text-lg font-semibold text-[#1f2430]">
+                {updatesMode === "yesterday" ? "昨日更新" : "今日更新"}
+              </h2>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={updateRows.length === 0}
+                  onClick={() =>
+                    void copyText(updateRows.map((item) => updateCopyLine(item, updateDayKey)).join("\n"))
+                  }
+                  className="btn btn-secondary disabled:opacity-50"
+                >
+                  复制全部
+                </button>
+                <button
+                  type="button"
+                  disabled={updateRows.length === 0}
+                  onClick={() => void copyText(updateAllLinksText(updateRows))}
+                  className="btn btn-secondary disabled:opacity-50"
+                >
+                  复制全部链接
+                </button>
+                <button
+                  type="button"
+                  aria-label="关闭"
+                  onClick={() => setUpdatesMode(null)}
+                  className="grid h-9 w-9 place-items-center rounded-xl text-xl leading-none text-[#667085] hover:bg-[#f2f4f7]"
+                >
+                  ×
+                </button>
+              </div>
+            </div>
+            <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
+              {updateRows.length === 0 ? (
+                <p className="py-10 text-center text-sm text-[#98a2b3]">
+                  {updatesMode === "yesterday" ? "昨天还没有更新。" : "今天还没有更新。"}
+                </p>
+              ) : (
+                <ul className="space-y-3">
+                  {updateRows.map((item) => {
+                    const lines = panCopyLines(item);
+                    return (
+                      <li
+                        key={item.id}
+                        className="flex flex-wrap items-start justify-between gap-3 rounded-xl border border-[#e6e8ee] px-3 py-3"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="inline-flex h-6 min-w-10 items-center justify-center rounded-md bg-[#f2f4f7] px-1.5 font-mono text-xs font-semibold text-[#667085]">
+                              {item.prefix}
+                            </span>
+                            <span className="truncate text-sm font-semibold text-[#1f2430]">
+                              {cleanCopyName(item.name) || "未填写名称"}
+                            </span>
+                          </div>
+                          <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-xs">
+                            {isEpisodeUpdatedOn(item, updateDayKey) ? (
+                              <>
+                                <span className="rounded-md bg-[#f2f4f7] px-1.5 py-0.5 text-[#667085]">
+                                  {episodeLabel(item.previous_episode)}
+                                </span>
+                                <span className="text-[#98a2b3]">→</span>
+                                <span className="rounded-md bg-[#ecfdf3] px-1.5 py-0.5 font-medium text-[#067647]">
+                                  {episodeLabel(item.latest_episode)}
+                                </span>
+                              </>
+                            ) : (
+                              <>
+                                <span className="rounded-md bg-[#eef4ff] px-1.5 py-0.5 font-medium text-[#3538cd]">
+                                  新增
+                                </span>
+                                {item.finished ? (
+                                  <span className="rounded-md bg-[#ecfdf3] px-1.5 py-0.5 font-medium text-[#067647]">
+                                    完结
+                                  </span>
+                                ) : null}
+                                {item.latest_episode != null ? (
+                                  <span className="rounded-md bg-[#ecfdf3] px-1.5 py-0.5 font-medium text-[#067647]">
+                                    {episodeLabel(item.latest_episode)}
+                                  </span>
+                                ) : null}
+                              </>
+                            )}
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {pans.map((pan) => {
+                            const url = item[pan.key].trim();
+                            return (
+                              <button
+                                key={pan.key}
+                                type="button"
+                                disabled={!url}
+                                onClick={() => void copyText(shareUrlForCopy(url))}
+                                className={`h-8 rounded-lg px-2.5 text-xs font-medium disabled:opacity-40 ${pan.tone}`}
+                              >
+                                {pan.label.replace("网盘", "")}
+                              </button>
+                            );
+                          })}
+                          <button
+                            type="button"
+                            disabled={lines.length === 0}
+                            onClick={() => void copyText(lines.join("\n"))}
+                            className="h-8 rounded-lg bg-[#eef2ff] px-2.5 text-xs font-medium text-[#3538cd] disabled:opacity-40"
+                          >
+                            全部复制
+                          </button>
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
             </div>
           </div>
         </div>

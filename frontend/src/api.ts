@@ -36,9 +36,65 @@ export type DirEntry = {
   created_at: number | null;
   modified_at: number | null;
   fs_id: number | null;
+  location?: string | null;
 };
 
 export type ShareLink = { url: string; password: string };
+
+export type BaiduRiskAuthWidget = {
+  saferand: string;
+  safesign: string;
+  safetpl: string;
+};
+
+export type BaiduRiskChannels = {
+  sms?: string;
+  email?: string;
+  support_type?: string[];
+  sms_needbind?: number;
+  email_needbind?: number;
+};
+
+export type BaiduRiskVerifyDetail = {
+  code: "baidu_risk_verify";
+  message: string;
+  authwidget: BaiduRiskAuthWidget;
+  channels: BaiduRiskChannels;
+};
+
+export class ApiError extends Error {
+  detail: unknown;
+
+  constructor(message: string, detail?: unknown) {
+    super(message);
+    this.name = "ApiError";
+    this.detail = detail;
+  }
+}
+
+export function asBaiduRiskVerify(error: unknown): BaiduRiskVerifyDetail | null {
+  if (!(error instanceof ApiError)) return null;
+  const detail = error.detail;
+  if (!detail || typeof detail !== "object") return null;
+  const body = detail as Record<string, unknown>;
+  if (body.code !== "baidu_risk_verify") return null;
+  const widget = body.authwidget;
+  if (!widget || typeof widget !== "object") return null;
+  const auth = widget as Record<string, unknown>;
+  if (typeof auth.saferand !== "string" || typeof auth.safesign !== "string") return null;
+  return {
+    code: "baidu_risk_verify",
+    message: typeof body.message === "string" ? body.message : error.message,
+    authwidget: {
+      saferand: auth.saferand,
+      safesign: auth.safesign,
+      safetpl: typeof auth.safetpl === "string" && auth.safetpl ? auth.safetpl : "filemanager",
+    },
+    channels: (body.channels && typeof body.channels === "object"
+      ? body.channels
+      : {}) as BaiduRiskChannels,
+  };
+}
 
 export type CopyTargetResult = { path: string; name: string; ok: boolean; error: string | null };
 export type CopyResult = { succeeded: number; failed: number; results: CopyTargetResult[] };
@@ -117,6 +173,14 @@ export type DownloadTask = {
   created_at: string;
 };
 
+export type TiebaAccount = {
+  id: number;
+  tieba_uid: string;
+  screen_name: string;
+  avatar_url: string | null;
+  status: string;
+};
+
 export type TiebaAuthor = {
   id: number;
   tieba_uid: string;
@@ -168,6 +232,7 @@ export type LibraryItem = {
   xunlei_url_backup?: string;
   quark_url: string;
   baidu_url: string;
+  created_at?: string | null;
   updated_at?: string | null;
 };
 
@@ -245,6 +310,19 @@ export type JobSummary = {
   failed: number;
 };
 
+function throwApiError(body: { detail?: unknown }): never {
+  const detail = body.detail;
+  if (typeof detail === "string") throw new ApiError(detail, detail);
+  if (detail && typeof detail === "object") {
+    const message =
+      typeof (detail as { message?: unknown }).message === "string"
+        ? ((detail as { message: string }).message)
+        : "请求失败";
+    throw new ApiError(message, detail);
+  }
+  throw new ApiError("请求失败", detail);
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, {
     ...init,
@@ -253,7 +331,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   });
   if (!response.ok) {
     const body = await response.json().catch(() => ({ detail: "请求失败" }));
-    throw new Error(typeof body.detail === "string" ? body.detail : "请求失败");
+    throwApiError(body);
   }
   return response.json();
 }
@@ -266,7 +344,7 @@ async function requestForm<T>(path: string, body: FormData): Promise<T> {
   });
   if (!response.ok) {
     const payload = await response.json().catch(() => ({ detail: "请求失败" }));
-    throw new Error(typeof payload.detail === "string" ? payload.detail : "请求失败");
+    throwApiError(payload);
   }
   return response.json();
 }
@@ -299,11 +377,29 @@ export const api = {
     request<WeiboAccount>(`/api/weibo/accounts/${accountId}/check`, { method: "POST" }),
   unbindWeiboAccount: (accountId: number) =>
     request<{ ok: boolean }>(`/api/weibo/accounts/${accountId}`, { method: "DELETE" }),
-  createWeiboPost: (accountIds: number[], text: string, images: File[]) => {
+  createWeiboPost: (
+    accountIds: number[],
+    text: string,
+    images: File[],
+    tieba?: {
+      publish: boolean;
+      accountId?: number;
+      forum?: string;
+      title?: string;
+      body?: string;
+    },
+  ) => {
     const body = new FormData();
     body.append("text", text);
     for (const id of accountIds) body.append("account_ids", String(id));
     for (const file of images) body.append("images", file);
+    if (tieba?.publish) {
+      body.append("publish_tieba", "true");
+      if (tieba.accountId != null) body.append("tieba_account_id", String(tieba.accountId));
+      if (tieba.forum) body.append("tieba_forum", tieba.forum);
+      if (tieba.title) body.append("tieba_title", tieba.title);
+      if (tieba.body) body.append("tieba_body", tieba.body);
+    }
     return requestForm<Job>("/api/weibo/posts", body);
   },
   retryWeiboPost: (jobId: number | string) =>
@@ -313,6 +409,31 @@ export const api = {
     request<{ prompt: string }>("/api/settings/weibo-manju-prompt", {
       method: "PUT",
       body: JSON.stringify({ prompt }),
+    }),
+  weiboManjuImageSource: () =>
+    request<{
+      id: number;
+      account_id: number;
+      directory: string;
+      label: string;
+      provider: string;
+      nickname: string;
+    } | null>("/api/settings/weibo-manju-image-source"),
+  saveWeiboManjuImageSource: (payload: {
+    account_id: number;
+    directory: string;
+    label: string;
+  }) =>
+    request<{
+      id: number;
+      account_id: number;
+      directory: string;
+      label: string;
+      provider: string;
+      nickname: string;
+    }>("/api/settings/weibo-manju-image-source", {
+      method: "PUT",
+      body: JSON.stringify(payload),
     }),
   generateWeiboManju: (title: string, accountCount: number) =>
     request<{ weibo_texts: string[]; tieba: { title: string; body: string } }>(
@@ -328,11 +449,33 @@ export const api = {
     account_ids: number[];
     weibo_texts?: string[];
     tieba?: { title: string; body: string };
+    auto_comment?: boolean;
+    auto_tieba?: boolean;
+    tieba_forum?: string;
+    tieba_account_id?: number;
   }) =>
     request<Job>("/api/weibo/manju/posts", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  tiebaPostAccounts: () => request<TiebaAccount[]>("/api/tieba/accounts"),
+  tiebaAccountForums: (accountId: number) =>
+    request<{ forums: { name: string; fid: string }[] }>(
+      `/api/tieba/accounts/${accountId}/forums`,
+    ),
+  startTiebaLogin: (accountId?: number) =>
+    request<{ id: string; status: string; nickname: string | null }>("/api/tieba/login", {
+      method: "POST",
+      body: JSON.stringify({ account_id: accountId ?? null }),
+    }),
+  tiebaLoginStatus: (sessionId: string) =>
+    request<{ id: string; status: string; nickname: string | null }>(
+      `/api/tieba/login/${sessionId}`,
+    ),
+  checkTiebaPostAccount: (accountId: number) =>
+    request<TiebaAccount>(`/api/tieba/accounts/${accountId}/check`, { method: "POST" }),
+  unbindTiebaPostAccount: (accountId: number) =>
+    request<{ ok: boolean }>(`/api/tieba/accounts/${accountId}`, { method: "DELETE" }),
   startPanLogin: (provider: "baidu" | "quark" | "xunlei", accountId?: number) =>
     request<{ id: string; status: string; nickname: string | null }>(`/api/accounts/${provider}/login`, {
       method: "POST",
@@ -346,6 +489,10 @@ export const api = {
     request<{ ok: boolean }>(`/api/accounts/${provider}/login/${id}`, { method: "DELETE" }),
   files: (accountId: number, dir: string) =>
     request<DirEntry[]>(`/api/accounts/${accountId}/files?dir=${encodeURIComponent(dir)}`),
+  searchFiles: (accountId: number, dir: string, query: string) => {
+    const params = new URLSearchParams({ dir, q: query });
+    return request<DirEntry[]>(`/api/accounts/${accountId}/files/search?${params.toString()}`);
+  },
   createFolder: (accountId: number, directory: string, name: string) =>
     request<DirEntry>(`/api/accounts/${accountId}/folders`, {
       method: "POST",
@@ -366,6 +513,25 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ paths }),
     }),
+  sendBaiduRiskVerify: (
+    accountId: number,
+    authwidget: BaiduRiskAuthWidget,
+    type: "sms" | "email" = "sms",
+  ) =>
+    request<{ ok: boolean }>(`/api/accounts/${accountId}/baidu/risk-verify/send`, {
+      method: "POST",
+      body: JSON.stringify({ authwidget, type }),
+    }),
+  checkBaiduRiskVerify: (
+    accountId: number,
+    authwidget: BaiduRiskAuthWidget,
+    vcode: string,
+    type: "sms" | "email" = "sms",
+  ) =>
+    request<{ ok: boolean }>(`/api/accounts/${accountId}/baidu/risk-verify/check`, {
+      method: "POST",
+      body: JSON.stringify({ authwidget, vcode, type }),
+    }),
   copyFiles: (
     accountId: number,
     body: { path: string; fs_id: number | null; name: string; is_dir: boolean; targets: string[] },
@@ -373,6 +539,26 @@ export const api = {
     request<CopyResult>(`/api/accounts/${accountId}/files/copy`, {
       method: "POST",
       body: JSON.stringify(body),
+    }),
+  copyFilesBatch: (
+    accountId: number,
+    body: {
+      items: Array<{ path: string; fs_id: number | null; name: string; is_dir: boolean }>;
+      dest: string;
+    },
+  ) =>
+    request<CopyResult>(`/api/accounts/${accountId}/files/copy-batch`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  moveFiles: (accountId: number, paths: string[], dest: string, sourceDir?: string) =>
+    request<{ ok: boolean }>(`/api/accounts/${accountId}/files/move`, {
+      method: "POST",
+      body: JSON.stringify({
+        paths,
+        dest,
+        source_dir: sourceDir || null,
+      }),
     }),
   shareFile: (accountId: number, body: { fs_id: number | null; path: string; name: string }) =>
     request<ShareLink>(`/api/accounts/${accountId}/files/share`, {

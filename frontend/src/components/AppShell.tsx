@@ -5,17 +5,28 @@ import BrandMark from "./BrandMark";
 
 const SIDEBAR_KEY = "pan-tools.sidebar-collapsed";
 
-const items = [
-  { to: "/accounts", label: "网盘账号", end: false, icon: "cloud" },
-  { to: "/transfer", label: "转存分享", end: false, icon: "folder" },
-  { to: "/library", label: "资源库", end: false, icon: "library" },
-  { to: "/tieba", label: "贴吧监控", end: false, icon: "list" },
-  { to: "/weibo", label: "微博", end: false, icon: "list" },
-  { to: "/stats", label: "数据概览", end: false, icon: "chart" },
-  { to: "/jobs", label: "执行记录", end: false, icon: "list" },
-  { to: "/downloads", label: "下载记录", end: false, icon: "download" },
-  { to: "/settings", label: "系统配置", end: false, icon: "gear" },
-] as const;
+type IconName = "cloud" | "folder" | "library" | "chart" | "list" | "download" | "gear" | "users" | "publish" | "monitor";
+
+const items: readonly { to: string; label: string; shortLabel: string; end: boolean; icon: IconName }[] = [
+  { to: "/transfer", label: "转存分享", shortLabel: "转存", end: false, icon: "folder" },
+  { to: "/library", label: "资源库", shortLabel: "资源库", end: false, icon: "library" },
+  { to: "/tieba", label: "数据监控", shortLabel: "监控", end: false, icon: "monitor" },
+  { to: "/weibo", label: "内容发布", shortLabel: "发布", end: false, icon: "publish" },
+  { to: "/stats", label: "数据概览", shortLabel: "概览", end: false, icon: "chart" },
+  { to: "/jobs", label: "执行记录", shortLabel: "记录", end: false, icon: "list" },
+  { to: "/downloads", label: "下载记录", shortLabel: "下载", end: false, icon: "download" },
+  { to: "/settings", label: "系统配置", shortLabel: "配置", end: false, icon: "gear" },
+];
+
+const MOBILE_PRIMARY_PATHS = ["/transfer", "/library", "/weibo", "/stats"] as const;
+
+function routeTitle(path: string) {
+  if (path.startsWith("/jobs/")) return "任务详情";
+  if (path === "/profile") return "个人信息";
+  if (path.startsWith("/admin/users")) return "会员管理";
+  const matched = items.find((item) => path === item.to || path.startsWith(`${item.to}/`));
+  return matched?.label ?? "网盘工具";
+}
 
 function navClass(active: boolean, collapsed: boolean) {
   return `flex h-10 w-full items-center gap-2.5 rounded-xl text-sm font-semibold ${
@@ -42,9 +53,10 @@ export default function AppShell({
 }) {
   const path = useLocation().pathname;
   const bleed = path === "/transfer";
-  const wide = path === "/stats" || path === "/tieba";
+  const wide = path === "/stats" || path === "/tieba" || path === "/weibo" || path === "/settings";
   const initial = user.email.slice(0, 1).toUpperCase();
   const [collapsed, setCollapsed] = useState(loadCollapsed);
+  const [drawerOpen, setDrawerOpen] = useState(false);
 
   useEffect(() => {
     try {
@@ -53,6 +65,26 @@ export default function AppShell({
       /* ignore */
     }
   }, [collapsed]);
+
+  useEffect(() => {
+    setDrawerOpen(false);
+  }, [path]);
+
+  useEffect(() => {
+    if (!drawerOpen) return;
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key === "Escape") setDrawerOpen(false);
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [drawerOpen]);
+
+  const mobilePrimaryItems = MOBILE_PRIMARY_PATHS.map(
+    (to) => items.find((item) => item.to === to)!,
+  );
+  const isSecondaryRoute = !MOBILE_PRIMARY_PATHS.some(
+    (to) => path === to || path.startsWith(`${to}/`),
+  );
 
   return (
     <div
@@ -66,6 +98,8 @@ export default function AppShell({
       >
         跳到主要内容
       </a>
+
+      {/* Desktop Sidebar */}
       <aside className="sticky top-0 hidden h-dvh flex-col border-r border-line bg-white lg:flex">
         <div className={`pb-2 pt-5 ${collapsed ? "px-3" : "px-5"}`}>
           <BrandMark compact={collapsed} />
@@ -165,65 +199,195 @@ export default function AppShell({
       </aside>
 
       <div className="min-w-0">
-        <header className="sticky top-0 z-30 border-b border-line bg-white lg:hidden">
-          <div className="flex items-center justify-between px-4 py-3">
-            <BrandMark />
-            <div className="flex items-center gap-3">
-              <NavLink to="/profile" className="max-w-[46vw] truncate text-[13px] font-semibold text-ink">
-                {user.email}
-              </NavLink>
-              <button type="button" onClick={onLogout} className="text-[13px] font-medium text-ink/60">
-                退出
+        {/* Mobile Top Bar */}
+        <header className="sticky top-0 z-30 border-b border-line bg-white/95 backdrop-blur-sm lg:hidden">
+          <div className="flex h-14 items-center justify-between gap-3 px-3">
+            <div className="flex min-w-0 items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setDrawerOpen(true)}
+                aria-label="打开导航菜单"
+                aria-expanded={drawerOpen}
+                className="grid h-10 w-10 shrink-0 place-items-center rounded-xl text-ink/75 hover:bg-muted"
+              >
+                <svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                  <path d="M3.5 5.5h13M3.5 10h13M3.5 14.5h13" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" />
+                </svg>
               </button>
+              <span className="truncate text-[15px] font-extrabold tracking-tight text-ink">
+                {routeTitle(path)}
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              <NavLink
+                to="/settings"
+                aria-label="系统配置"
+                className={({ isActive }) =>
+                  `grid h-9 w-9 place-items-center rounded-xl ${
+                    isActive ? "bg-primary/10 text-primary-dark" : "text-ink/60 hover:bg-muted"
+                  }`
+                }
+              >
+                <NavIcon name="gear" />
+              </NavLink>
+              <NavLink
+                to="/profile"
+                aria-label="个人信息"
+                className="grid h-8 w-8 place-items-center rounded-full bg-primary/10 text-xs font-bold text-primary-dark ring-1 ring-primary/20"
+              >
+                {initial}
+              </NavLink>
             </div>
           </div>
-          <nav className="flex gap-1 overflow-x-auto px-3 pb-2">
-            {items.map((item) => (
+        </header>
+
+        {/* Mobile Slide-Over Navigation Drawer */}
+        {drawerOpen ? (
+          <div
+            className="fixed inset-0 z-50 bg-ink/45 backdrop-blur-[2px] lg:hidden"
+            role="presentation"
+            onClick={() => setDrawerOpen(false)}
+          >
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-label="全部功能菜单"
+              className="flex h-full w-[min(82vw,300px)] flex-col bg-white shadow-2xl"
+              onClick={(event) => event.stopPropagation()}
+            >
+              <div className="flex items-center justify-between border-b border-line px-4 py-4">
+                <BrandMark />
+                <button
+                  type="button"
+                  onClick={() => setDrawerOpen(false)}
+                  aria-label="关闭菜单"
+                  className="grid h-9 w-9 place-items-center rounded-xl text-ink/50 hover:bg-muted hover:text-ink"
+                >
+                  <svg width="18" height="18" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+                    <path d="M5 5l8 8M13 5l-8 8" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+                  </svg>
+                </button>
+              </div>
+              <nav className="flex-1 space-y-1 overflow-y-auto px-3 py-3" aria-label="移动端主导航">
+                {items.map((item) => (
+                  <NavLink
+                    key={item.to}
+                    to={item.to}
+                    end={item.end}
+                    className={({ isActive }) => navClass(isActive, false)}
+                  >
+                    <NavIcon name={item.icon} />
+                    <span className="truncate">{item.label}</span>
+                  </NavLink>
+                ))}
+                {user.role === "admin" ? (
+                  <NavLink
+                    to="/admin/users"
+                    className={({ isActive }) => navClass(isActive, false)}
+                  >
+                    <NavIcon name="users" />
+                    <span className="truncate">会员管理</span>
+                  </NavLink>
+                ) : null}
+              </nav>
+              <div className="border-t border-line p-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))]">
+                <NavLink
+                  to="/profile"
+                  className={({ isActive }) =>
+                    `flex items-center gap-2.5 rounded-xl px-2.5 py-2.5 ${isActive ? "bg-muted" : "hover:bg-muted"}`
+                  }
+                >
+                  <span className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-primary/10 text-xs font-bold text-primary-dark">
+                    {initial}
+                  </span>
+                  <span className="min-w-0">
+                    <span className="block truncate text-sm font-semibold text-ink">{user.email}</span>
+                    <span className="block text-xs text-ink/45">
+                      {user.role === "admin" ? "管理员" : user.effective_plan === "paid" ? "付费用户" : "普通用户"}
+                    </span>
+                  </span>
+                </NavLink>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDrawerOpen(false);
+                    onLogout();
+                  }}
+                  className="mt-1.5 flex h-10 w-full items-center gap-2 rounded-xl px-2.5 text-sm font-semibold text-danger/85 hover:bg-red-50 hover:text-danger"
+                >
+                  <svg width="16" height="16" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+                    <path
+                      d="M7 3.5H4.5A1.5 1.5 0 0 0 3 5v8a1.5 1.5 0 0 0 1.5 1.5H7M11.5 12.5 15 9m0 0-3.5-3.5M15 9H7"
+                      stroke="currentColor"
+                      strokeWidth="1.5"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
+                  退出登录
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : null}
+
+        <main
+          id="main"
+          className={
+            bleed
+              ? "min-h-[calc(100dvh-3.5rem)] pb-[calc(4.25rem+env(safe-area-inset-bottom))] lg:h-dvh lg:min-h-0 lg:pb-0"
+              : wide
+                ? "mx-auto w-full max-w-[1440px] px-4 pt-5 pb-[calc(5.25rem+env(safe-area-inset-bottom))] sm:px-6 lg:px-8 lg:py-8"
+                : "mx-auto w-full max-w-6xl px-4 pt-5 pb-[calc(5.25rem+env(safe-area-inset-bottom))] sm:px-6 lg:px-8 lg:py-8"
+          }
+        >
+          {children}
+        </main>
+
+        {/* Mobile Bottom Tab Bar */}
+        <nav
+          aria-label="底部主导航"
+          className="fixed inset-x-0 bottom-0 z-30 border-t border-line bg-white/95 pb-[env(safe-area-inset-bottom)] backdrop-blur-sm lg:hidden"
+        >
+          <div className="grid h-16 grid-cols-5">
+            {mobilePrimaryItems.map((item) => (
               <NavLink
                 key={item.to}
                 to={item.to}
                 end={item.end}
                 className={({ isActive }) =>
-                  `shrink-0 rounded-full px-3 py-1.5 text-[13px] font-medium ${
-                    isActive ? "bg-primary text-white" : "text-ink/60"
+                  `flex flex-col items-center justify-center gap-1 text-[11px] font-semibold transition-colors ${
+                    isActive ? "text-primary" : "text-ink/50"
                   }`
                 }
               >
-                {item.label}
+                <NavIcon name={item.icon} />
+                <span>{item.shortLabel}</span>
               </NavLink>
             ))}
-            {user.role === "admin" ? (
-              <NavLink
-                to="/admin/users"
-                className={({ isActive }) =>
-                  `shrink-0 rounded-full px-3 py-1.5 text-[13px] font-medium ${
-                    isActive ? "bg-primary text-white" : "text-ink/60"
-                  }`
-                }
-              >
-                会员
-              </NavLink>
-            ) : null}
-          </nav>
-        </header>
-        <main
-          id="main"
-          className={
-            bleed
-              ? "min-h-[calc(100dvh-6.5rem)] lg:h-dvh lg:min-h-0"
-              : wide
-                ? "mx-auto w-full max-w-[1440px] px-4 py-6 sm:px-6 lg:px-8 lg:py-8"
-                : "mx-auto w-full max-w-6xl px-4 py-6 sm:px-6 lg:px-8 lg:py-8"
-          }
-        >
-          {children}
-        </main>
+            <button
+              type="button"
+              onClick={() => setDrawerOpen(true)}
+              className={`flex flex-col items-center justify-center gap-1 text-[11px] font-semibold transition-colors ${
+                isSecondaryRoute || drawerOpen ? "text-primary" : "text-ink/50"
+              }`}
+            >
+              <svg width="16" height="16" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+                <rect x="2.75" y="2.75" width="5" height="5" rx="1.2" stroke="currentColor" strokeWidth="1.5" />
+                <rect x="10.25" y="2.75" width="5" height="5" rx="1.2" stroke="currentColor" strokeWidth="1.5" />
+                <rect x="2.75" y="10.25" width="5" height="5" rx="1.2" stroke="currentColor" strokeWidth="1.5" />
+                <rect x="10.25" y="10.25" width="5" height="5" rx="1.2" stroke="currentColor" strokeWidth="1.5" />
+              </svg>
+              <span>更多</span>
+            </button>
+          </div>
+        </nav>
       </div>
     </div>
   );
 }
 
-function NavIcon({ name }: { name: "cloud" | "folder" | "library" | "chart" | "list" | "download" | "gear" | "users" }) {
+function NavIcon({ name }: { name: IconName }) {
   const common = { width: 16, height: 16, viewBox: "0 0 18 18", fill: "none", "aria-hidden": true as const };
   if (name === "cloud") {
     return (
@@ -251,37 +415,44 @@ function NavIcon({ name }: { name: "cloud" | "folder" | "library" | "chart" | "l
     return (
       <svg {...common}>
         <path
-          d="M3.5 4.5h4.2c.6 0 1.2.2 1.6.6L9 5.8l-.3-.7c.4-.4 1-.6 1.6-.6h4.2v9H10c-.6 0-1.1.2-1.5.6-.4-.4-.9-.6-1.5-.6H3.5v-9Z"
+          d="M3 4.5h12M3 9h12M3 13.5h12"
           stroke="currentColor"
           strokeWidth="1.5"
+          strokeLinecap="round"
+        />
+      </svg>
+    );
+  }
+  if (name === "publish") {
+    return (
+      <svg {...common}>
+        <path
+          d="M15.2 3.2 8.5 9.9M15.2 3.2 11 15.2l-2.5-5.3-5.3-2.5 12-4.2Z"
+          stroke="currentColor"
+          strokeWidth="1.45"
+          strokeLinecap="round"
           strokeLinejoin="round"
         />
+      </svg>
+    );
+  }
+  if (name === "monitor") {
+    return (
+      <svg {...common}>
+        <path
+          d="M2.5 9s2.5-4.2 6.5-4.2S15.5 9 15.5 9 13 13.2 9 13.2 2.5 9 2.5 9Z"
+          stroke="currentColor"
+          strokeWidth="1.45"
+          strokeLinejoin="round"
+        />
+        <circle cx="9" cy="9" r="1.9" stroke="currentColor" strokeWidth="1.45" />
       </svg>
     );
   }
   if (name === "chart") {
     return (
       <svg {...common}>
-        <path d="M4 14.5V9M9 14.5V4M14 14.5v-3.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
-      </svg>
-    );
-  }
-  if (name === "list") {
-    return (
-      <svg {...common}>
-        <path d="M6 4.5h9M6 9h9M6 13.5h9M3 4.5h.01M3 9h.01M3 13.5h.01" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
-      </svg>
-    );
-  }
-  if (name === "gear") {
-    return (
-      <svg {...common}>
-        <path
-          d="M9 11.2a2.2 2.2 0 1 0 0-4.4 2.2 2.2 0 0 0 0 4.4ZM9 2.8v1.4M9 13.8v1.4M3.4 5.6l1.2.7M13.4 11.7l1.2.7M3.4 12.4l1.2-.7M13.4 6.3l1.2-.7"
-          stroke="currentColor"
-          strokeWidth="1.5"
-          strokeLinecap="round"
-        />
+        <path d="M3.5 14.5V9.5M9 14.5V5.5M14.5 14.5V3.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
       </svg>
     );
   }
@@ -289,7 +460,7 @@ function NavIcon({ name }: { name: "cloud" | "folder" | "library" | "chart" | "l
     return (
       <svg {...common}>
         <path
-          d="M9 3v8m0 0 3-3m-3 3L6 8M3.5 13.5v.5A1.5 1.5 0 0 0 5 15.5h8a1.5 1.5 0 0 0 1.5-1.5v-.5"
+          d="M9 3.5v8m0 0-3-3m3 3 3-3M3.5 14.5h11"
           stroke="currentColor"
           strokeWidth="1.5"
           strokeLinecap="round"
@@ -298,14 +469,32 @@ function NavIcon({ name }: { name: "cloud" | "folder" | "library" | "chart" | "l
       </svg>
     );
   }
+  if (name === "gear") {
+    return (
+      <svg {...common}>
+        <circle cx="9" cy="9" r="2.5" stroke="currentColor" strokeWidth="1.5" />
+        <path
+          d="M9 2.5v1.6M9 13.9v1.6M2.5 9h1.6M13.9 9h1.6M4.4 4.4l1.1 1.1M12.5 12.5l1.1 1.1M13.6 4.4l-1.1 1.1M5.5 12.5l-1.1 1.1"
+          stroke="currentColor"
+          strokeWidth="1.5"
+          strokeLinecap="round"
+        />
+      </svg>
+    );
+  }
+  if (name === "users") {
+    return (
+      <svg {...common}>
+        <circle cx="7" cy="6.5" r="2.25" stroke="currentColor" strokeWidth="1.5" />
+        <path d="M3 14a4 4 0 0 1 8 0" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+        <circle cx="12.5" cy="7.2" r="1.7" stroke="currentColor" strokeWidth="1.4" />
+        <path d="M12.2 11a3.2 3.2 0 0 1 3.3 3" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+      </svg>
+    );
+  }
   return (
     <svg {...common}>
-      <path
-        d="M6.2 8.2a2.2 2.2 0 1 0 0-4.4 2.2 2.2 0 0 0 0 4.4ZM12.2 7.4a1.8 1.8 0 1 0 0-3.6 1.8 1.8 0 0 0 0 3.6ZM3.2 14.2c.4-1.8 1.8-2.8 3-2.8s2.6 1 3 2.8M11 11.6c.8-.2 1.7.1 2.3.8.6.6.8 1.3.8 1.8"
-        stroke="currentColor"
-        strokeWidth="1.5"
-        strokeLinecap="round"
-      />
+      <path d="M4 5.5h10M4 9h10M4 12.5h6.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
     </svg>
   );
 }

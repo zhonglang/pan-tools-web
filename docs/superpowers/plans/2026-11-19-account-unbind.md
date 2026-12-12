@@ -31,7 +31,7 @@
 - Modify: `backend/app/api/routes/accounts.py`
 - Modify: `backend/tests/test_accounts.py`
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 在 `backend/tests/test_accounts.py` 末尾追加：
 
@@ -123,12 +123,12 @@ def test_unbind_other_users_account_is_404(client):
     assert response.json()["detail"] == "账号不存在"
 ```
 
-- [ ] **Step 2: 跑测试确认失败**
+- [x] **Step 2: 跑测试确认失败**
 
 Run: `cd backend && .venv/bin/python -m pytest tests/test_accounts.py::test_unbind_account_removes_row tests/test_accounts.py::test_unbind_cascades_related_rows tests/test_accounts.py::test_unbind_other_users_account_is_404 -q`
 Expected: FAIL（404 或路由不存在）
 
-- [ ] **Step 3: 实现 `delete_for_user`**
+- [x] **Step 3: 实现 `delete_for_user`**
 
 在 `backend/app/crud/accounts.py` 增加：
 
@@ -176,7 +176,7 @@ def delete_for_user(session: Session, user_id: int, account_id: int) -> bool:
     return True
 ```
 
-- [ ] **Step 4: 增加路由**
+- [x] **Step 4: 增加路由**
 
 在 `backend/app/api/routes/accounts.py` 的 list 路由附近增加：
 
@@ -196,12 +196,12 @@ def unbind_account(
 
 注意：该路由必须注册在 `/{provider}/login/...` 等更具体路径之后，或确保 `account_id` 为 int 不会吞掉 `baidu` 等字面量（FastAPI 对 int 路径参数会拒绝非数字，故 `/baidu/login` 仍安全）。放在文件靠前 list 之后即可。
 
-- [ ] **Step 5: 跑测试确认通过**
+- [x] **Step 5: 跑测试确认通过**
 
 Run: `cd backend && .venv/bin/python -m pytest tests/test_accounts.py -q`
 Expected: PASS
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add backend/app/crud/accounts.py backend/app/api/routes/accounts.py backend/tests/test_accounts.py
@@ -216,7 +216,7 @@ git commit -m "feat: allow hard-unbind of pan accounts"
 - Modify: `frontend/src/api.ts`
 - Modify: `frontend/src/pages/AccountsPage.tsx`
 
-- [ ] **Step 1: API 方法**
+- [x] **Step 1: API 方法**
 
 在 `frontend/src/api.ts` 的 `accounts: () => ...` 旁增加：
 
@@ -225,7 +225,7 @@ unbindAccount: (accountId: number) =>
   request<{ ok: boolean }>(`/api/accounts/${accountId}`, { method: "DELETE" }),
 ```
 
-- [ ] **Step 2: 页面按钮**
+- [x] **Step 2: 页面按钮**
 
 在 `AccountsPage` 账号卡片操作区，「重新登录」旁增加解绑：
 
@@ -255,7 +255,7 @@ async function unbind(account: PanAccount) {
 
 与「重新登录」用 `flex gap-2` 包在一起。
 
-- [ ] **Step 3: Commit**
+- [x] **Step 3: Commit**
 
 ```bash
 git add frontend/src/api.ts frontend/src/pages/AccountsPage.tsx

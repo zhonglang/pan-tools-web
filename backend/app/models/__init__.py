@@ -8,11 +8,13 @@ from app.models.linked_rename import LinkedRenameMember
 from app.models.setting import ShareSetting
 from app.models.share import AccountStatDay, ShareLink, ShareStatSnapshot
 from app.models.tieba import TiebaAuthor, TiebaPost, TiebaPostViewDay
+from app.models.tieba_account import TiebaAccount
 from app.models.upload import UploadTask
 from app.models.usage import DailyUsage
 from app.models.user import User
 from app.models.weibo import WeiboAccount
 from app.models.weibo_manju import WeiboManjuRun
+from app.models.weibo_manju_image import WeiboManjuImageSource
 
 __all__ = [
     "AccountStatDay",
@@ -28,11 +30,13 @@ __all__ = [
     "ShareLink",
     "ShareSetting",
     "ShareStatSnapshot",
+    "TiebaAccount",
     "TiebaAuthor",
     "TiebaPost",
     "TiebaPostViewDay",
     "UploadTask",
     "User",
     "WeiboAccount",
+    "WeiboManjuImageSource",
     "WeiboManjuRun",
 ]

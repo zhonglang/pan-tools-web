@@ -86,7 +86,7 @@ def test_add_and_list_authors_isolated(client, monkeypatch):
         assert list_authors(session, other_id) == []
 
 
-def test_refresh_updates_posts_but_not_view_days(client, monkeypatch):
+def test_refresh_upserts_today_view_day(client, monkeypatch):
     register(client, "refresh@example.com")
     monkeypatch.setattr(
         "app.services.tieba.resolve_author",
@@ -97,6 +97,7 @@ def test_refresh_updates_posts_but_not_view_days(client, monkeypatch):
             portrait="p2002",
         ),
     )
+    views = {"value": 42}
     monkeypatch.setattr(
         "app.services.tieba.iter_posts",
         lambda client_obj, author, limit=500, sleeper=None: [
@@ -104,10 +105,11 @@ def test_refresh_updates_posts_but_not_view_days(client, monkeypatch):
                 tid="88",
                 title="作品",
                 url="https://tieba.baidu.com/p/88",
-                view_count=42,
+                view_count=views["value"],
             )
         ],
     )
+    # 08:00 UTC = 16:00 上海，stat_date 取当天 2026-11-16
     now = datetime(2026, 11, 16, 8, 0, tzinfo=timezone.utc)
     with client.app.state.session_factory() as session:
         user_id = _user_id(session, "refresh@example.com")
@@ -119,7 +121,19 @@ def test_refresh_updates_posts_but_not_view_days(client, monkeypatch):
         posts = session.scalars(select(TiebaPost).where(TiebaPost.author_id == author_id)).all()
         assert len(posts) == 1
         assert posts[0].view_count == 42
-        assert session.scalars(select(TiebaPostViewDay)).all() == []
+        day = session.scalars(select(TiebaPostViewDay)).one()
+        assert day.post_id == posts[0].id
+        assert day.stat_date == date(2026, 11, 16)
+        assert day.view_count == 42
+
+        views["value"] = 55
+        later = datetime(2026, 11, 16, 12, 0, tzinfo=timezone.utc)
+        refresh_author_posts(session, user_id, author_id, client=None, now=later)
+        session.commit()
+        days = session.scalars(select(TiebaPostViewDay)).all()
+        assert len(days) == 1
+        assert days[0].stat_date == date(2026, 11, 16)
+        assert days[0].view_count == 55
 
 
 def test_list_posts_delta_uses_yesterday_row(client):
@@ -209,14 +223,23 @@ def test_tieba_api_isolation_and_refresh(client, monkeypatch):
     added = client.post("/api/tieba/authors", json={"query": "6006"})
     assert added.status_code == 201
     author_id = added.json()["id"]
+    assert added.json()["pinned"] is False
+    assert added.json()["post_count"] == 0
     refreshed = client.post(f"/api/tieba/authors/{author_id}/refresh")
     assert refreshed.status_code == 200
+    assert refreshed.json()["post_count"] == 1
     posts = client.get(f"/api/tieba/authors/{author_id}/posts")
     assert posts.status_code == 200
     body = posts.json()
     assert len(body) == 1
     assert body[0]["view_count"] == 9
     assert body[0]["delta"] is None
+    pinned = client.patch(f"/api/tieba/authors/{author_id}/pin", json={"pinned": True})
+    assert pinned.status_code == 200
+    assert pinned.json()["pinned"] is True
+    authors = client.get("/api/tieba/authors").json()
+    assert authors[0]["id"] == author_id
+    assert authors[0]["post_count"] == 1
     client.post("/api/auth/logout")
     register(client, "u2@example.com")
     assert client.get("/api/tieba/authors").json() == []
@@ -248,15 +271,15 @@ def test_tieba_flow_refresh_then_daily_delta(client, monkeypatch):
 
     monkeypatch.setattr("app.services.tieba.iter_posts", fake_posts)
     register(client, "flow@example.com")
-    author_id = client.post("/api/tieba/authors", json={"query": "7007"}).json()["id"]
-    assert client.post(f"/api/tieba/authors/{author_id}/refresh").status_code == 200
-    posts = client.get(f"/api/tieba/authors/{author_id}/posts").json()
-    assert posts[0]["view_count"] == 100
-    assert posts[0]["delta"] is None
-
-    now = datetime(2026, 11, 16, 0, 1, tzinfo=SHANGHAI).astimezone(timezone.utc)
+    day = date(2026, 11, 16)
+    dawn = datetime(2026, 11, 16, 0, 1, tzinfo=SHANGHAI).astimezone(timezone.utc)
+    afternoon = datetime(2026, 11, 16, 15, 0, tzinfo=SHANGHAI).astimezone(timezone.utc)
     with client.app.state.session_factory() as session:
         user_id = _user_id(session, "flow@example.com")
+        author = add_author(session, user_id, "7007", client=None)
+        session.commit()
+        author_id = author.id
+        # 凌晨日结写入「昨天」基线
         job = Job(
             user_id=user_id,
             account_id=None,
@@ -264,21 +287,31 @@ def test_tieba_flow_refresh_then_daily_delta(client, monkeypatch):
             status="pending",
             directory=author_directory(author_id),
             directory_label="流程作者",
-            created_at=now,
-            updated_at=now,
+            created_at=dawn,
+            updated_at=dawn,
         )
         session.add(job)
         session.commit()
-        execute_tieba_sync(session, client=None, job=job, sleeper=lambda _: None, now=now)
+        execute_tieba_sync(session, client=None, job=job, sleeper=lambda _: None, now=dawn)
         session.commit()
         assert job.status == "succeeded"
+        rows = list_posts_with_delta(session, user_id, author_id, today=day)
+        assert rows[0]["view_count"] == 100
+        assert rows[0]["yesterday_view_count"] == 100
+        assert rows[0]["delta"] == 0
 
-    views["value"] = 130
-    assert client.post(f"/api/tieba/authors/{author_id}/refresh").status_code == 200
-    posts = client.get(f"/api/tieba/authors/{author_id}/posts").json()
-    assert posts[0]["view_count"] == 130
-    assert posts[0]["yesterday_view_count"] == 100
-    assert posts[0]["delta"] == 30
+        views["value"] = 130
+        refresh_author_posts(session, user_id, author_id, client=None, now=afternoon)
+        session.commit()
+        rows = list_posts_with_delta(session, user_id, author_id, today=day)
+        assert rows[0]["view_count"] == 130
+        assert rows[0]["yesterday_view_count"] == 100
+        assert rows[0]["delta"] == 30
+        # 当日刷新写入/更新「今天」快照，供次日日增使用
+        today_day = session.scalars(
+            select(TiebaPostViewDay).where(TiebaPostViewDay.stat_date == day)
+        ).one()
+        assert today_day.view_count == 130
 
 
 def test_execute_tieba_sync_writes_yesterday_view_day(client, monkeypatch):

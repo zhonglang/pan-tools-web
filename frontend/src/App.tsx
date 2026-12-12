@@ -3,7 +3,6 @@ import { Navigate, Route, Routes, useNavigate } from "react-router-dom";
 import { api, type User } from "./api";
 import AppShell from "./components/AppShell";
 import BrandMark from "./components/BrandMark";
-import AccountsPage from "./pages/AccountsPage";
 import AdminUsersPage from "./pages/AdminUsersPage";
 import DownloadsPage from "./pages/DownloadsPage";
 import JobPage from "./pages/JobPage";
@@ -58,15 +57,7 @@ export default function App() {
       <Route path="/register" element={<RegisterPage onAuthenticated={onAuthenticated} />} />
       <Route
         path="/accounts"
-        element={
-          user ? (
-            <AppShell user={user} onLogout={onLogout}>
-              <AccountsPage />
-            </AppShell>
-          ) : (
-            <Navigate to="/login" />
-          )
-        }
+        element={<Navigate to={user ? "/settings?tab=accounts" : "/login"} replace />}
       />
       <Route
         path="/transfer"
@@ -201,7 +192,7 @@ export default function App() {
           )
         }
       />
-      <Route path="/" element={<Navigate to={user ? "/accounts" : "/login"} replace />} />
+      <Route path="/" element={<Navigate to={user ? "/transfer" : "/login"} replace />} />
     </Routes>
   );
 }

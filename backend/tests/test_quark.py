@@ -644,3 +644,74 @@ def test_quark_copy_raises_when_name_exists():
 
     with pytest.raises(DuplicateName):
         adapter_for("quark", client_for(handler)).copy(COOKIE, "/fid-src", "/fid-dest", "同名")
+
+
+def test_quark_move_many_posts_file_move_and_waits_task():
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/file/move"):
+            seen["body"] = json.loads(request.content.decode())
+            return httpx.Response(200, json={"status": 200, "data": {"task_id": "t-move"}})
+        if path.endswith("/task"):
+            seen["task_id"] = request.url.params["task_id"]
+            return httpx.Response(200, json={"status": 200, "data": {"status": 2}})
+        raise AssertionError(path)
+
+    adapter_for("quark", client_for(handler)).move_many(
+        COOKIE, ["/fid-1", "/fid-2"], "/", sleeper=lambda _s: None
+    )
+    assert seen["body"] == {
+        "action_type": 1,
+        "to_pdir_fid": "0",
+        "filelist": ["fid-1", "fid-2"],
+        "exclude_fids": [],
+    }
+    assert seen["task_id"] == "t-move"
+
+
+def test_quark_search_uses_native_api_at_root_and_bfs_in_subdir():
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/file/search"):
+            assert request.url.params["q"] == "漫剧"
+            return httpx.Response(
+                200,
+                json={
+                    "status": 200,
+                    "data": {
+                        "list": [
+                            {"fid": "f-root", "file_name": "热门漫剧.jpg", "file_type": 1, "size": 512}
+                        ]
+                    },
+                },
+            )
+        if path.endswith("/file/sort"):
+            pdir = request.url.params["pdir_fid"]
+            if pdir == "dir-a":
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": 200,
+                        "data": {"list": [{"fid": "dir-b", "file_name": "子目录", "file_type": 0}]},
+                    },
+                )
+            if pdir == "dir-b":
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": 200,
+                        "data": {
+                            "list": [{"fid": "f-sub", "file_name": "漫剧01.mp4", "file_type": 1, "size": 900}]
+                        },
+                    },
+                )
+        raise AssertionError(str(request.url))
+
+    adapter = adapter_for("quark", client_for(handler))
+    root_rows = adapter.search(COOKIE, "/", "漫剧")
+    assert len(root_rows) == 1 and root_rows[0].path == "/f-root"
+    sub_rows = adapter.search(COOKIE, "/dir-a", "漫剧")
+    assert len(sub_rows) == 1 and sub_rows[0].path == "/f-sub"
+    assert sub_rows[0].location == "子目录"

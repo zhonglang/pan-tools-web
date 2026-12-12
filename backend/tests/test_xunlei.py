@@ -250,6 +250,54 @@ def test_open_download_falls_back_to_xunlei_media_link():
     assert b"".join(stream) == b"media"
 
 
+def test_open_download_prefers_http_for_xunlei_lixian_nodes():
+    seen_schemes: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/files/file-3"):
+            return httpx.Response(
+                200,
+                json={
+                    "id": "file-3",
+                    "kind": "drive#file",
+                    "web_content_link": "https://vod17906-a12-vip-lixian.xunlei.com/download/?fid=abc",
+                },
+            )
+        seen_schemes.append(request.url.scheme)
+        return httpx.Response(
+            206, content=b"fast", headers={"Content-Range": "bytes 0-3/4"}
+        )
+
+    stream = adapter_for("xunlei", client_for(handler)).open_download(_cookie(), "/file-3")
+    assert b"".join(stream) == b"fast"
+    assert seen_schemes == ["http"]
+
+
+def test_open_download_falls_back_to_http_when_https_resets():
+    seen_schemes: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/files/file-4"):
+            return httpx.Response(
+                200,
+                json={
+                    "id": "file-4",
+                    "kind": "drive#file",
+                    "web_content_link": "https://cdn.example/f.bin",
+                },
+            )
+        seen_schemes.append(request.url.scheme)
+        if request.url.scheme == "https":
+            raise httpx.ConnectError("SSL EOF")
+        return httpx.Response(
+            206, content=b"ok", headers={"Content-Range": "bytes 0-1/2"}
+        )
+
+    stream = adapter_for("xunlei", client_for(handler)).open_download(_cookie(), "/file-4")
+    assert b"".join(stream) == b"ok"
+    assert seen_schemes == ["https", "http"]
+
+
 def test_xunlei_copy_posts_to_parent():
     calls = {"list": 0, "task": 0}
     sleeps: list[float] = []
@@ -396,3 +444,51 @@ def test_xunlei_uses_warmed_token_after_refresh():
     assert adapter.list_dir(_cookie(expires_at=int(time.time()) + 3600), "/") == []
     assert calls["files"] == 3  # 401 + retry + second list_dir
     assert json.loads(adapter.warmed)["refresh_token"] == "refresh-2"
+
+
+def test_xunlei_move_many_posts_batch_move_and_waits_task():
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/files:batchMove"):
+            seen["body"] = json.loads(request.content.decode())
+            return httpx.Response(200, json={"task_id": "task-move-1"})
+        if path.endswith("/tasks/task-move-1"):
+            seen["polled"] = True
+            return httpx.Response(200, json={"id": "task-move-1", "phase": "PHASE_TYPE_COMPLETE"})
+        raise AssertionError(path)
+
+    adapter_for("xunlei", client_for(handler)).move_many(
+        _cookie(), ["/fid-a", "/fid-b"], "/", sleeper=lambda _s: None
+    )
+    assert seen["body"] == {"ids": ["fid-a", "fid-b"], "to": {"parent_id": ""}}
+    assert seen["polled"] is True
+
+
+def test_xunlei_search_only_searches_current_directory():
+    called_parents: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/files"):
+            parent = request.url.params.get("parent_id", "")
+            called_parents.append(parent)
+            assert parent == "root-folder"
+            return httpx.Response(
+                200,
+                json={
+                    "files": [
+                        {"id": "child-folder", "name": "合集", "kind": "drive#folder"},
+                        {"id": "vid-1", "name": "精彩漫剧.mp4", "kind": "drive#file", "size": "1234"},
+                        {"id": "vid-2", "name": "其他视频.mp4", "kind": "drive#file", "size": "567"},
+                    ],
+                    "next_page_token": "",
+                },
+            )
+        raise AssertionError(str(request.url))
+
+    rows = adapter_for("xunlei", client_for(handler)).search(_cookie(), "/root-folder", "漫剧")
+    assert called_parents == ["root-folder"]
+    assert len(rows) == 1
+    assert rows[0].path == "/vid-1"
+    assert rows[0].name == "精彩漫剧.mp4"

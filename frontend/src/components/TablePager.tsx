@@ -1,5 +1,5 @@
 export const PAGE_SIZE = 10;
-export const PAGE_SIZES = [10, 20, 50] as const;
+export const PAGE_SIZES = [10, 20, 50, 100] as const;
 
 export function pageOf<T>(rows: T[], page: number, pageSize = PAGE_SIZE) {
   const pages = Math.max(1, Math.ceil(rows.length / pageSize));
@@ -47,57 +47,64 @@ export default function TablePager({
   let ellipsis = 0;
 
   return (
-    <div className="flex flex-wrap items-center justify-end gap-2 border-t border-line px-4 py-3">
-      <span className="mr-1 text-sm text-[#595959]">共 {total} 条</span>
-      <button type="button" className="pager-icon" aria-label="上一页" disabled={current <= 1} onClick={() => onPage(current - 1)}>
-        <Chevron direction="left" />
-      </button>
-      {items.map((item) => {
-        if (item === "ellipsis") {
-          ellipsis += 1;
-          const backward = ellipsis === 1 && current > 4;
-          const target = backward ? Math.max(1, current - 5) : Math.min(pages, current + 5);
-          return (
-            <button key={`${item}-${ellipsis}`} type="button" className="pager-ellipsis" aria-label={backward ? "向前 5 页" : "向后 5 页"} onClick={() => onPage(target)}>
-              …
-            </button>
-          );
-        }
-        const active = item === current;
-        return (
-          <button
-            key={item}
-            type="button"
-            className={active ? "pager-page pager-page-active" : "pager-page"}
-            aria-current={active ? "page" : undefined}
-            onClick={() => onPage(item)}
-          >
-            {item}
-          </button>
-        );
-      })}
-      <button type="button" className="pager-icon" aria-label="下一页" disabled={current >= pages} onClick={() => onPage(current + 1)}>
-        <Chevron direction="right" />
-      </button>
-      {onPageSize ? (
-        <label className="relative ml-1">
-          <span className="sr-only">每页条数</span>
-          <select
-            className="pager-size"
-            value={pageSize}
-            onChange={(event) => onPageSize(Number(event.target.value))}
-          >
-            {PAGE_SIZES.map((size) => (
-              <option key={size} value={size}>
-                {size}/页
-              </option>
-            ))}
-          </select>
-          <span className="pointer-events-none absolute top-1/2 right-2.5 -translate-y-1/2 text-[#8c8c8c]">
-            <Chevron direction="down" />
-          </span>
-        </label>
-      ) : null}
+    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line px-3 py-3 sm:justify-end sm:px-4">
+      <span className="text-xs text-[#595959] sm:mr-1 sm:text-sm">共 {total} 条</span>
+      <div className="flex items-center gap-1.5 sm:gap-2">
+        <button type="button" className="pager-icon" aria-label="上一页" disabled={current <= 1} onClick={() => onPage(current - 1)}>
+          <Chevron direction="left" />
+        </button>
+        <span className="px-1.5 text-xs font-semibold text-ink/75 tabular-nums sm:hidden">
+          {current} / {pages}
+        </span>
+        <span className="hidden items-center gap-2 sm:inline-flex">
+          {items.map((item) => {
+            if (item === "ellipsis") {
+              ellipsis += 1;
+              const backward = ellipsis === 1 && current > 4;
+              const target = backward ? Math.max(1, current - 5) : Math.min(pages, current + 5);
+              return (
+                <button key={`${item}-${ellipsis}`} type="button" className="pager-ellipsis" aria-label={backward ? "向前 5 页" : "向后 5 页"} onClick={() => onPage(target)}>
+                  …
+                </button>
+              );
+            }
+            const active = item === current;
+            return (
+              <button
+                key={item}
+                type="button"
+                className={active ? "pager-page pager-page-active" : "pager-page"}
+                aria-current={active ? "page" : undefined}
+                onClick={() => onPage(item)}
+              >
+                {item}
+              </button>
+            );
+          })}
+        </span>
+        <button type="button" className="pager-icon" aria-label="下一页" disabled={current >= pages} onClick={() => onPage(current + 1)}>
+          <Chevron direction="right" />
+        </button>
+        {onPageSize ? (
+          <label className="relative ml-0.5 sm:ml-1">
+            <span className="sr-only">每页条数</span>
+            <select
+              className="pager-size"
+              value={pageSize}
+              onChange={(event) => onPageSize(Number(event.target.value))}
+            >
+              {PAGE_SIZES.map((size) => (
+                <option key={size} value={size}>
+                  {size}/页
+                </option>
+              ))}
+            </select>
+            <span className="pointer-events-none absolute top-1/2 right-2.5 -translate-y-1/2 text-[#8c8c8c]">
+              <Chevron direction="down" />
+            </span>
+          </label>
+        ) : null}
+      </div>
     </div>
   );
 }

@@ -22,7 +22,7 @@ export default function RegisterPage({ onAuthenticated }: RegisterPageProps) {
     try {
       const user = await api.register(email, password);
       onAuthenticated(user);
-      navigate("/accounts");
+      navigate("/settings?tab=accounts");
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "注册失败");
     } finally {

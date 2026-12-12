@@ -31,6 +31,21 @@ class TransferFailed(Exception):
     pass
 
 
+class RiskVerifyRequired(Exception):
+    """Baidu filemanager returned errno=132 and needs SMS/email verification."""
+
+    def __init__(
+        self,
+        authwidget: dict[str, str],
+        channels: dict | None = None,
+        message: str = "百度要求安全验证后才能继续操作",
+    ) -> None:
+        super().__init__(message)
+        self.authwidget = authwidget
+        self.channels = channels or {}
+        self.message = message
+
+
 class NotAFile(Exception):
     pass
 

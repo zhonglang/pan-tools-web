@@ -6,7 +6,7 @@ import httpx
 from app.adapters import weibo as weibo_adapter
 from app.adapters.weibo import WeiboApiError
 from app.core.crypto import encrypt_cookie
-from app.models import Job, JobItem, WeiboAccount, User
+from app.models import Job, JobItem, TiebaAccount, WeiboAccount, User
 from app.pans import weibo_login
 from app.services.weibo import execute_weibo_post
 from sqlalchemy import select
@@ -52,6 +52,77 @@ def test_parse_jsonp():
     assert payload["data"]["qrid"] == "abc"
 
 
+def test_parse_wbsso_user_extracts_uid():
+    text = (
+        'STK_1({"result":true,"userinfo":{"uniqueid":"8241650293",'
+        '"displayname":"木木爱看漫"}});'
+    )
+    assert weibo_login._parse_wbsso_user(text) == ("8241650293", "木木爱看漫")
+    assert weibo_login._parse_wbsso_user('STK_1({"result":false});') is None
+
+
+def test_warm_does_not_call_removed_getuserinfo():
+    calls: list[str] = []
+
+    class FakeResponse:
+        status_code = 200
+        cookies = type("C", (), {"jar": [type("K", (), {"name": "XSRF-TOKEN", "value": "t"})()]})()
+
+    class FakeClient:
+        def get(self, url, **kwargs):
+            calls.append(str(url))
+            return FakeResponse()
+
+    warmed, xsrf = weibo_adapter._warm(FakeClient(), "SUB=1")
+    assert xsrf == "t"
+    assert all("getuserinfo" not in url for url in calls)
+    assert any("weibo.com" in url for url in calls)
+
+
+def test_httpx_params_replace_existing_query():
+    """回归：httpx params= 会丢掉 URL 里已有的 ticket。"""
+    import httpx
+
+    url = "https://passport.weibo.com/wbsso/login?ticket=ST-keep-me&ssosavestate=1"
+    with httpx.Client() as client:
+        req = client.build_request(
+            "GET", url, params={"action": "login", "callback": "STK_1"}
+        )
+    assert "ticket=" not in str(req.url)
+
+    fixed = weibo_login._append_query(url, action="login", callback="STK_1")
+    assert "ticket=ST-keep-me" in fixed
+    assert "action=login" in fixed
+    assert "callback=STK_1" in fixed
+
+
+def test_plan_cross_domain_hops_shapes():
+    weibo_bot = weibo_login._plan_cross_domain_hops(
+        [
+            "https://passport.example/a",
+            "https://passport.example/b?x=1",
+            "https://passport.weibo.com/wbsso/login?ticket=ST-abc&ssosavestate=1",
+        ]
+    )
+    assert "action=login" in weibo_bot[0]
+    assert weibo_bot[1] == "https://passport.example/b?x=1"
+    assert "ticket=ST-abc" in weibo_bot[2]
+    assert "action=login" in weibo_bot[2]
+    assert "callback=" in weibo_bot[2]
+
+    csdn = weibo_login._plan_cross_domain_hops(
+        [
+            "https://passport.97973.com/sso/crossdomain?x=1",
+            "https://passport.weibo.cn/sso/crossdomain?y=1",
+            "https://passport.weibo.com/wbsso/login?ticket=ST-t&ssosavestate=2",
+        ]
+    )
+    assert csdn[0].endswith("crossdomain?x=1")
+    assert "action=login" in csdn[1]
+    assert "ticket=ST-t" in csdn[2]
+    assert "action=login" in csdn[2]
+
+
 def test_poll_qr_maps_retcodes(monkeypatch):
     class FakeResponse:
         def __init__(self, text):
@@ -95,7 +166,7 @@ def test_poll_qr_maps_retcodes(monkeypatch):
     def fake_exchange(client, alt):
         calls["n"] += 1
         assert alt == "ALT-x"
-        return "SUB=1; SUBP=2"
+        return "SUB=1; SUBP=2; XSRF-TOKEN=tok"
 
     monkeypatch.setattr(weibo_login, "_exchange_alt", fake_exchange)
     ready = weibo_login.poll_qr(
@@ -105,7 +176,7 @@ def test_poll_qr_maps_retcodes(monkeypatch):
         "q",
     )
     assert ready.status == "ready"
-    assert ready.cookie == "SUB=1; SUBP=2"
+    assert ready.cookie == "SUB=1; SUBP=2; XSRF-TOKEN=tok"
     assert calls["n"] == 1
 
 
@@ -175,6 +246,76 @@ def test_publish_status_text_only(monkeypatch):
     result = weibo_adapter.publish_status(FakeClient(), "SUB=x", "你好", [])
     assert result["idstr"] == "99"
     assert any(c[0] == "post" and "statuses/update" in c[1] for c in calls)
+
+
+def test_create_comment_desktop_ok():
+    calls = []
+
+    class FakeResponse:
+        def __init__(self, status_code=200, text="", json_data=None, cookies=None):
+            self.status_code = status_code
+            self.text = text
+            self._json = json_data
+            self.cookies = type("C", (), {"jar": cookies or []})()
+
+        def json(self):
+            if self._json is None:
+                raise ValueError("no json")
+            return self._json
+
+    class FakeClient:
+        def get(self, url, **kwargs):
+            calls.append(("get", str(url)))
+            return FakeResponse(
+                text="ok",
+                cookies=[type("K", (), {"name": "XSRF-TOKEN", "value": "tok"})()],
+            )
+
+        def post(self, url, **kwargs):
+            calls.append(("post", str(url), kwargs.get("data")))
+            return FakeResponse(
+                json_data={"ok": 1, "data": {"id": "55", "idstr": "55"}},
+            )
+
+    result = weibo_adapter.create_comment(
+        FakeClient(), "SUB=x", "888", "渡：https://pan.baidu.com/s/1"
+    )
+    assert result["idstr"] == "55"
+    assert any(c[0] == "post" and "comments/create" in c[1] for c in calls)
+
+
+def test_create_comment_falls_back_to_mobile():
+    calls = []
+
+    class FakeResponse:
+        def __init__(self, status_code=200, text="", json_data=None, cookies=None):
+            self.status_code = status_code
+            self.text = text
+            self._json = json_data
+            self.cookies = type("C", (), {"jar": cookies or []})()
+            self.url = "https://m.weibo.cn/detail/888"
+
+        def json(self):
+            if self._json is None:
+                raise ValueError("no json")
+            return self._json
+
+    class FakeClient:
+        def get(self, url, **kwargs):
+            calls.append(("get", str(url)))
+            return FakeResponse(
+                cookies=[type("K", (), {"name": "XSRF-TOKEN", "value": "tok"})()],
+            )
+
+        def post(self, url, **kwargs):
+            calls.append(("post", str(url), kwargs.get("data")))
+            if "weibo.com/ajax/comments/create" in str(url):
+                return FakeResponse(json_data={"ok": 0, "msg": "接口错误"})
+            return FakeResponse(json_data={"ok": 1, "data": {"id": "66"}})
+
+    result = weibo_adapter.create_comment(FakeClient(), "SUB=x", "888", "跨：link")
+    assert result["idstr"] == "66"
+    assert any("m.weibo.cn/api/comments/create" in c[1] for c in calls if c[0] == "post")
 
 
 def test_upload_pic_uses_base64():
@@ -349,3 +490,154 @@ def test_unbind_weibo_account(client):
         account_id = add_weibo_account(session, user_id, "3003", "解绑号")
     assert client.delete(f"/api/weibo/accounts/{account_id}").status_code == 200
     assert client.get("/api/weibo/accounts").json() == []
+
+
+def add_tieba_account(session, user_id: int, uid: str = "tb-manual", name: str = "贴吧号") -> int:
+    account = TiebaAccount(
+        user_id=user_id,
+        tieba_uid=uid,
+        screen_name=name,
+        avatar_url=None,
+        cookie_ciphertext=encrypt_cookie("BDUSS=tb; STOKEN=st", KEY),
+        status="valid",
+        created_at=NOW,
+        updated_at=NOW,
+    )
+    session.add(account)
+    session.commit()
+    session.refresh(account)
+    return account.id
+
+
+def test_manual_tieba_only_post_with_images_and_execute(client, monkeypatch):
+    user_id = register(client, email="manual-tieba-only@example.com")
+    thread_calls: list[dict] = []
+
+    def fake_thread(client_obj, cookie, *, forum, title, content, images=None):
+        thread_calls.append(
+            {
+                "forum": forum,
+                "title": title,
+                "content": content,
+                "images": list(images or []),
+            }
+        )
+        return {
+            "tid": "777",
+            "fid": "88",
+            "forum": forum,
+            "url": "https://tieba.baidu.com/p/777",
+        }
+
+    monkeypatch.setattr("app.services.weibo.tieba_create_thread", fake_thread)
+    monkeypatch.setattr(
+        "app.api.routes.weibo.resolve_post_forum",
+        lambda session, client_obj, user_id, account, preferred=None: (
+            (preferred or "").strip() or "默认吧"
+        ),
+    )
+
+    with client.app.state.session_factory() as session:
+        tieba_id = add_tieba_account(session, user_id, "tb-1", "贴吧甲")
+
+    response = client.post(
+        "/api/weibo/posts",
+        data={
+            "publish_tieba": "true",
+            "tieba_account_id": str(tieba_id),
+            "tieba_forum": "漫剧吧",
+            "tieba_title": "手动贴吧标题",
+            "tieba_body": "手动贴吧正文",
+        },
+        files=[("images", ("cover.png", b"\x89PNG-cover", "image/png"))],
+    )
+    assert response.status_code == 201, response.text
+    job_id = response.json()["id"]
+    with client.app.state.session_factory() as session:
+        job = session.get(Job, job_id)
+        items = list(session.scalars(select(JobItem).where(JobItem.job_id == job_id)))
+        assert len(items) == 1
+        payload = json.loads(items[0].input_text)
+        assert payload["channel"] == "tieba"
+        assert payload["image_account_id"] == 0
+        assert payload["forum"] == "漫剧吧"
+        execute_weibo_post(session, client=None, job=job, now=NOW)
+        session.commit()
+        assert session.get(JobItem, items[0].id).status == "succeeded"
+        assert session.get(Job, job_id).status == "succeeded"
+    assert len(thread_calls) == 1
+    assert thread_calls[0]["title"] == "手动贴吧标题"
+    assert thread_calls[0]["content"] == "手动贴吧正文"
+    assert len(thread_calls[0]["images"]) == 1
+    assert thread_calls[0]["images"][0] == ("00_cover.png", b"\x89PNG-cover")
+
+
+def test_manual_dual_platform_post_creates_weibo_and_tieba_items(client, monkeypatch):
+    user_id = register(client, email="manual-dual@example.com")
+    weibo_calls: list[dict] = []
+    thread_calls: list[dict] = []
+
+    def fake_weibo(client_obj, cookie, text, images):
+        weibo_calls.append({"text": text, "images": len(images)})
+        return {"idstr": "wb-99", "id": 99, "text": text}
+
+    def fake_thread(client_obj, cookie, *, forum, title, content, images=None):
+        thread_calls.append(
+            {"forum": forum, "title": title, "content": content, "images": len(images or [])}
+        )
+        return {
+            "tid": "888",
+            "fid": "99",
+            "forum": forum,
+            "url": "https://tieba.baidu.com/p/888",
+        }
+
+    monkeypatch.setattr("app.services.weibo.publish_status", fake_weibo)
+    monkeypatch.setattr("app.services.weibo.tieba_create_thread", fake_thread)
+    monkeypatch.setattr(
+        "app.api.routes.weibo.resolve_post_forum",
+        lambda session, client_obj, user_id, account, preferred=None: (
+            (preferred or "").strip() or "默认吧"
+        ),
+    )
+
+    with client.app.state.session_factory() as session:
+        weibo_id = add_weibo_account(session, user_id, "6001", "微双发")
+        tieba_id = add_tieba_account(session, user_id, "tb-2", "贴吧双发")
+
+    response = client.post(
+        "/api/weibo/posts",
+        data={
+            "account_ids": str(weibo_id),
+            "text": "同步微博正文",
+            "publish_tieba": "true",
+            "tieba_account_id": str(tieba_id),
+            "tieba_forum": "双发吧",
+            "tieba_title": "同步贴吧标题",
+            "tieba_body": "同步贴吧正文",
+        },
+        files=[("images", ("pic.jpg", b"jpg-bytes", "image/jpeg"))],
+    )
+    assert response.status_code == 201, response.text
+    job_id = response.json()["id"]
+    with client.app.state.session_factory() as session:
+        job = session.get(Job, job_id)
+        items = list(
+            session.scalars(
+                select(JobItem).where(JobItem.job_id == job_id).order_by(JobItem.id)
+            )
+        )
+        assert len(items) == 2
+        execute_weibo_post(session, client=None, job=job, now=NOW)
+        session.commit()
+        items = list(
+            session.scalars(
+                select(JobItem).where(JobItem.job_id == job_id).order_by(JobItem.id)
+            )
+        )
+        assert all(item.status == "succeeded" for item in items)
+        assert session.get(Job, job_id).status == "succeeded"
+    assert weibo_calls == [{"text": "同步微博正文", "images": 1}]
+    assert thread_calls == [
+        {"forum": "双发吧", "title": "同步贴吧标题", "content": "同步贴吧正文", "images": 1}
+    ]

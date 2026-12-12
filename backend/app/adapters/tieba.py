@@ -4,10 +4,12 @@ Endpoints used:
 - Author panel: GET https://tieba.baidu.com/home/get/panel?id=portrait&ie=utf-8
 - Author json:  GET https://tieba.baidu.com/i/sys/user_json?uid=UID|un=USERNAME
 - Post titles:  GET https://tieba.baidu.com/home/get/getthread?id={portrait}&pn={n}&ie=utf-8
-- Post views:   POST http://c.tieba.baidu.com/c/u/feed/userpost (freq_num == 浏览量)
+- Post views:   POST http://c.tieba.baidu.com/c/u/feed/userpost?is_thread=1 (freq_num == 浏览量)
 
-Note: numeric UID must use user_json?uid= — never panel?id=<digits>.
-Web getthread omits view counts; client userpost.freq_num is the view count.
+Note: numeric UID must never use panel?id=<digits> (returns unrelated users).
+Prefer homepage portrait links; bare UID is validated via client profile / user_json.
+Web getthread omits view counts; client userpost with is_thread=1 returns author
+threads + freq_num. Without is_thread, some accounts only return old reply activity.
 """
 
 from __future__ import annotations
@@ -30,9 +32,12 @@ PANEL_URL = "https://tieba.baidu.com/home/get/panel"
 GET_THREAD_URL = "https://tieba.baidu.com/home/get/getthread"
 SEARCH_THREAD_URL = "https://tieba.baidu.com/mo/q/search/thread"
 USERPOST_URL = "http://c.tieba.baidu.com/c/u/feed/userpost"
+USER_PROFILE_URL = "http://c.tieba.baidu.com/c/u/user/profile"
 CLIENT_SECRET = "tiebaclient!!!"
 CLIENT_VERSION = "8.2.2"
-POST_SOFT_LIMIT = 500
+# Safety ceiling only — fetch continues while Tieba reports has_more.
+POST_SOFT_LIMIT = 5000
+USERPOST_MAX_PAGES = 200
 
 
 class TiebaError(Exception):
@@ -92,12 +97,22 @@ def resolve_author_query(query: str) -> dict[str, str]:
 
 
 def _decode_body(content: bytes) -> str:
-    for encoding in ("utf-8", "gb18030", "gbk"):
-        try:
-            return content.decode(encoding)
-        except UnicodeDecodeError:
-            continue
-    return content.decode("utf-8", errors="replace")
+    # Tieba often labels user_json as charset=GBK while the body is truncated UTF-8.
+    # Falling back to GBK turns nicknames into mojibake; prefer UTF-8 with replace.
+    try:
+        return content.decode("utf-8")
+    except UnicodeDecodeError:
+        utf8 = content.decode("utf-8", errors="replace")
+        stripped = utf8.lstrip()
+        if stripped.startswith("{") or stripped.startswith("["):
+            if utf8.count("\ufffd") <= 4:
+                return utf8
+        for encoding in ("gb18030", "gbk"):
+            try:
+                return content.decode(encoding)
+            except UnicodeDecodeError:
+                continue
+        return utf8
 
 
 def _load_json(raw: str | bytes) -> Any:
@@ -332,6 +347,56 @@ def lookup_uid_from_thread(client, tid: str, *, portrait: str | None = None) -> 
     return None
 
 
+def lookup_uid_from_pb_page(client, tid: str, *, portrait: str | None = None) -> str | None:
+    """Resolve author UID via client thread page when web search returns nothing."""
+    if not hasattr(client, "post"):
+        return None
+    payload = _client_signed(
+        {
+            "kz": tid,
+            "pn": "1",
+            "rn": "1",
+            "_client_type": "2",
+            "_client_version": CLIENT_VERSION,
+            "_client_id": f"wappc_{int(time.time() * 1000)}",
+            "_phone_imei": "000000000000000",
+            "net_type": "1",
+        }
+    )
+    try:
+        raw = _post_form(
+            client,
+            "http://c.tieba.baidu.com/c/f/pb/page",
+            payload,
+            user_agent=f"bdtieba/{CLIENT_VERSION}",
+        )
+        data = _load_json(raw)
+    except TiebaError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    portrait_norm = normalize_portrait(portrait)
+    candidates: list[dict[str, Any]] = []
+    thread = data.get("thread") if isinstance(data.get("thread"), dict) else {}
+    author = thread.get("author") if isinstance(thread.get("author"), dict) else None
+    if author:
+        candidates.append(author)
+    user_list = data.get("user_list")
+    if isinstance(user_list, list):
+        candidates.extend(row for row in user_list if isinstance(row, dict))
+    for row in candidates:
+        uid = row.get("id") or row.get("user_id")
+        if uid is None or not str(uid).isdigit():
+            continue
+        row_portrait = normalize_portrait(
+            str(row.get("portrait") or "").rsplit("/", 1)[-1] or None
+        )
+        if portrait_norm and row_portrait and row_portrait != portrait_norm:
+            continue
+        return str(uid)
+    return None
+
+
 def enrich_author_uid(client, info: TiebaAuthorInfo) -> TiebaAuthorInfo:
     if info.tieba_uid.isdigit() or not info.portrait:
         return info
@@ -347,6 +412,8 @@ def enrich_author_uid(client, info: TiebaAuthorInfo) -> TiebaAuthorInfo:
     if not posts:
         return info
     uid = lookup_uid_from_thread(client, posts[0].tid, portrait=info.portrait)
+    if not uid:
+        uid = lookup_uid_from_pb_page(client, posts[0].tid, portrait=info.portrait)
     if uid:
         info.tieba_uid = uid
         info.home_url = _home_url(portrait=info.portrait, uid=uid)
@@ -414,8 +481,8 @@ def _post_form(client, url: str, data: dict[str, str], *, user_agent: str) -> by
 def parse_userpost_payload(raw: str | bytes) -> list[TiebaPostInfo]:
     """Parse client userpost list; freq_num is the public view count.
 
-    This feed includes replies to other users' threads. Callers must only use it
-    to enrich metrics for tids already known to belong to the monitored author.
+    Prefer requesting with is_thread=1 so the feed is author threads (not replies).
+    Callers should still only enrich tids already known from getthread.
     """
     data = _load_json(raw)
     if not isinstance(data, dict):
@@ -464,12 +531,15 @@ def fetch_userpost_pages(
     collected: list[TiebaPostInfo] = []
     seen: set[str] = set()
     page = 1
-    while len(collected) < limit and page <= 40:
+    while len(collected) < limit and page <= USERPOST_MAX_PAGES:
         payload = _client_signed(
             {
                 "uid": uid,
                 "pn": str(page),
                 "rn": "50",
+                # Critical: without is_thread=1, some authors only return old replies
+                # and current threads never get freq_num / view counts.
+                "is_thread": "1",
                 "_client_type": "2",
                 "_client_version": CLIENT_VERSION,
                 "_client_id": f"wappc_{int(time.time() * 1000)}",
@@ -530,6 +600,88 @@ def _enrich_name_from_portrait(client, info: TiebaAuthorInfo) -> TiebaAuthorInfo
     return info
 
 
+def _resolve_via_client_profile(client, uid: str) -> TiebaAuthorInfo | None:
+    """Resolve numeric UID via app profile API; reject empty shell accounts."""
+    if not hasattr(client, "post"):
+        return None
+    payload = _client_signed(
+        {
+            "uid": uid,
+            "need_post_count": "1",
+            "page": "1",
+            "_client_type": "2",
+            "_client_version": CLIENT_VERSION,
+            "_client_id": f"wappc_{int(time.time() * 1000)}",
+            "_phone_imei": "000000000000000",
+            "net_type": "1",
+        }
+    )
+    try:
+        raw = _post_form(
+            client,
+            USER_PROFILE_URL,
+            payload,
+            user_agent=f"bdtieba/{CLIENT_VERSION}",
+        )
+        data = _load_json(raw)
+    except TiebaError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    if str(data.get("error_code") or "0") not in ("0", ""):
+        return None
+    user = data.get("user") if isinstance(data.get("user"), dict) else {}
+    if not user:
+        return None
+    got_uid = str(user.get("id") or user.get("user_id") or "").strip()
+    if got_uid and got_uid != str(uid):
+        return None
+    portrait = normalize_portrait(
+        str(user.get("portrait") or "").rsplit("/", 1)[-1] or None
+    )
+    name = _pick_name(
+        user.get("show_nickname"),
+        user.get("name_show"),
+        user.get("name"),
+        fallback="",
+    )
+    thread_num = _as_int(user.get("thread_num"))
+    post_num = _as_int(user.get("post_num"))
+    # Tieba echoes arbitrary digits as hollow profiles (empty name, zero activity).
+    if not name and thread_num <= 0 and post_num <= 0:
+        raise TiebaError("无效的贴吧 UID，请改用主页链接添加")
+    if not portrait and not name:
+        raise TiebaError("无效的贴吧 UID，请改用主页链接添加")
+    return TiebaAuthorInfo(
+        tieba_uid=str(uid),
+        name=name or str(uid),
+        home_url=_home_url(portrait=portrait, uid=str(uid)),
+        avatar_url=_avatar_from_portrait(portrait),
+        portrait=portrait,
+    )
+
+
+def _resolve_numeric_uid(client, uid: str) -> TiebaAuthorInfo:
+    # Never call panel?id=<digits> — Tieba may return a different user.
+    try:
+        profile = _resolve_via_client_profile(client, uid)
+    except TiebaError:
+        raise
+    except Exception:
+        profile = None
+    if profile is not None:
+        return _enrich_name_from_portrait(client, profile)
+    try:
+        info = _resolve_via_user_json(client, {"uid": uid})
+    except TiebaError as error:
+        raise TiebaError("无效的贴吧 UID，请改用主页链接添加") from error
+    if info.tieba_uid != uid:
+        info.tieba_uid = uid
+    if not info.portrait:
+        raise TiebaError("无效的贴吧 UID，请改用主页链接添加")
+    return _enrich_name_from_portrait(client, info)
+
+
 def resolve_author(client, query: str) -> TiebaAuthorInfo:
     parsed = resolve_author_query(query)
     last_error: Exception | None = None
@@ -537,15 +689,7 @@ def resolve_author(client, query: str) -> TiebaAuthorInfo:
     if parsed["kind"] == "uid" or (
         parsed["kind"] == "id" and re.fullmatch(r"\d+", parsed["value"])
     ):
-        # Numeric UID: ONLY user_json?uid= .
-        # Do NOT call panel?id=<digits> — Tieba may return a different user.
-        try:
-            info = _resolve_via_user_json(client, {"uid": parsed["value"]})
-            if info.tieba_uid != parsed["value"]:
-                info.tieba_uid = parsed["value"]
-            return _enrich_name_from_portrait(client, info)
-        except TiebaError as error:
-            raise TiebaError("无效的贴吧用户") from error
+        return _resolve_numeric_uid(client, parsed["value"])
 
     if parsed["kind"] == "id":
         attempts = [
@@ -642,10 +786,9 @@ def iter_posts(
         return web_posts
 
     try:
-        # Pull a full view map (up to soft limit) so web titles can be filled even when
-        # the caller only asks for a short preview list.
+        # Pull view/reply map covering the same ceiling as author threads.
         client_posts = fetch_userpost_pages(
-            client, author.tieba_uid, limit=POST_SOFT_LIMIT, sleeper=sleep
+            client, author.tieba_uid, limit=limit, sleeper=sleep
         )
     except TiebaError:
         client_posts = []
@@ -665,9 +808,7 @@ def iter_posts(
                 ),
                 forum_name=post.forum_name or (extra.forum_name if extra else ""),
                 reply_count=(
-                    extra.reply_count
-                    if extra is not None and extra.reply_count
-                    else post.reply_count
+                    extra.reply_count if extra is not None else post.reply_count
                 ),
                 published_at=post.published_at or (extra.published_at if extra else None),
             )

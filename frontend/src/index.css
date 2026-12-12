@@ -39,6 +39,7 @@ textarea {
 button,
 a {
   cursor: pointer;
+  touch-action: manipulation;
 }
 
 ::selection {
@@ -49,6 +50,11 @@ a {
 :focus-visible {
   outline: 2px solid #0d9488;
   outline-offset: 2px;
+}
+
+.search-input:focus,
+.search-input:focus-visible {
+  outline: none;
 }
 
 * {

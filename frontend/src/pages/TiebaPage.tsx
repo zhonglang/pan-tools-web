@@ -4,6 +4,10 @@ import PageHeader from "../components/PageHeader";
 import TableLoading from "../components/TableLoading";
 import TablePager, { PAGE_SIZE, pageOf } from "../components/TablePager";
 
+type SortKey = "view_count" | "delta" | "reply_count" | "published_at";
+type SortDir = "asc" | "desc";
+type TableSort = { key: SortKey; dir: SortDir };
+
 function formatCount(value: number | null | undefined) {
   if (value == null) return "—";
   return value.toLocaleString("zh-CN");
@@ -29,6 +33,49 @@ function formatTime(value: string | null | undefined) {
   }).format(new Date(normalized));
 }
 
+function comparePosts(left: TiebaPost, right: TiebaPost, sort: TableSort) {
+  const factor = sort.dir === "asc" ? 1 : -1;
+  if (sort.key === "published_at") {
+    const leftTs = left.published_at ? Date.parse(left.published_at) : 0;
+    const rightTs = right.published_at ? Date.parse(right.published_at) : 0;
+    return (leftTs - rightTs) * factor || right.id - left.id;
+  }
+  const leftValue = left[sort.key] ?? Number.NEGATIVE_INFINITY;
+  const rightValue = right[sort.key] ?? Number.NEGATIVE_INFINITY;
+  return (leftValue - rightValue) * factor || right.id - left.id;
+}
+
+function SortHeader({
+  label,
+  sortKey,
+  tableSort,
+  onSort,
+}: {
+  label: string;
+  sortKey: SortKey;
+  tableSort: TableSort;
+  onSort: (key: SortKey) => void;
+}) {
+  const active = tableSort.key === sortKey;
+  return (
+    <th
+      className="whitespace-nowrap px-4 py-3 font-semibold"
+      aria-sort={active ? (tableSort.dir === "asc" ? "ascending" : "descending") : "none"}
+    >
+      <button
+        type="button"
+        onClick={() => onSort(sortKey)}
+        className={`inline-flex items-center gap-1 ${active ? "text-ink" : "text-ink/50 hover:text-ink/70"}`}
+      >
+        {label}
+        <span className="w-3 text-[10px]" aria-hidden="true">
+          {active ? (tableSort.dir === "asc" ? "↑" : "↓") : "↕"}
+        </span>
+      </button>
+    </th>
+  );
+}
+
 export default function TiebaPage() {
   const [authors, setAuthors] = useState<TiebaAuthor[]>([]);
   const [selectedId, setSelectedId] = useState<number | null>(null);
@@ -40,9 +87,40 @@ export default function TiebaPage() {
   const [busy, setBusy] = useState(false);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(PAGE_SIZE);
+  const [tableSort, setTableSort] = useState<TableSort>({ key: "view_count", dir: "desc" });
+  const [forumFilter, setForumFilter] = useState<string | null>(null);
+  const [titleSearch, setTitleSearch] = useState("");
 
   const selected = authors.find((row) => row.id === selectedId) ?? null;
-  const paged = useMemo(() => pageOf(posts, page, pageSize), [posts, page, pageSize]);
+
+  const forumStats = useMemo(() => {
+    const map = new Map<string, { name: string; count: number; views: number }>();
+    for (const post of posts) {
+      const name = post.forum_name?.trim() || "未知贴吧";
+      const current = map.get(name) ?? { name, count: 0, views: 0 };
+      current.count += 1;
+      current.views += post.view_count || 0;
+      map.set(name, current);
+    }
+    return [...map.values()].sort((a, b) => b.count - a.count || b.views - a.views);
+  }, [posts]);
+
+  const filteredPosts = useMemo(() => {
+    const keyword = titleSearch.trim().toLowerCase();
+    let rows = posts;
+    if (forumFilter != null) {
+      rows = rows.filter((post) => (post.forum_name?.trim() || "未知贴吧") === forumFilter);
+    }
+    if (keyword) {
+      rows = rows.filter((post) => (post.title || "").toLowerCase().includes(keyword));
+    }
+    return [...rows].sort((left, right) => comparePosts(left, right, tableSort));
+  }, [posts, forumFilter, tableSort, titleSearch]);
+
+  const paged = useMemo(
+    () => pageOf(filteredPosts, page, pageSize),
+    [filteredPosts, page, pageSize],
+  );
 
   async function loadAuthors(preferredId?: number | null) {
     const rows = await api.tiebaAuthors();
@@ -60,12 +138,16 @@ export default function TiebaPage() {
       setPosts([]);
       setPostsLoaded(true);
       setPage(1);
+      setForumFilter(null);
+      setTitleSearch("");
       return;
     }
     setPostsLoaded(false);
     const rows = await api.tiebaPosts(authorId);
     setPosts(rows);
     setPage(1);
+    setForumFilter(null);
+    setTitleSearch("");
     setPostsLoaded(true);
   }
 
@@ -87,6 +169,15 @@ export default function TiebaPage() {
       stopped = true;
     };
   }, []);
+
+  function onSort(key: SortKey) {
+    setTableSort((current) =>
+      current.key === key
+        ? { key, dir: current.dir === "asc" ? "desc" : "asc" }
+        : { key, dir: key === "published_at" ? "desc" : "desc" },
+    );
+    setPage(1);
+  }
 
   async function onSelect(authorId: number) {
     setSelectedId(authorId);
@@ -130,6 +221,20 @@ export default function TiebaPage() {
     }
   }
 
+  async function onPin(author: TiebaAuthor) {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      await api.pinTiebaAuthor(author.id, !author.pinned);
+      await loadAuthors(selectedId);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "置顶失败");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function onRefresh() {
     if (selectedId == null || busy) return;
     setBusy(true);
@@ -147,9 +252,9 @@ export default function TiebaPage() {
 
   return (
     <div className="space-y-5">
-      <PageHeader title="贴吧监控" description="监控贴吧作者作品浏览量，凌晨自动落昨日数据" />
+      <PageHeader title="数据监控" description="监控贴吧作者作品浏览量，凌晨自动落昨日数据" />
       {error ? <p className="rounded-xl bg-[#fef3f2] px-3 py-2 text-sm text-[#b42318]">{error}</p> : null}
-      <div className="grid gap-4 xl:grid-cols-[240px_minmax(0,1fr)]">
+      <div className="grid gap-4 xl:grid-cols-[260px_minmax(0,1fr)]">
         <aside className="rounded-2xl border border-line bg-white">
           <div className="border-b border-line px-3 py-3">
             <p className="text-sm font-semibold text-ink">监控作者</p>
@@ -160,7 +265,7 @@ export default function TiebaPage() {
                 onKeyDown={(event) => {
                   if (event.key === "Enter") void onAdd();
                 }}
-                placeholder="链接 / 用户名 / UID"
+                placeholder="主页链接（推荐）/ 用户名 / 数字UID"
                 className="h-9 min-w-0 flex-1 rounded-lg border border-line px-2.5 text-sm outline-none focus:border-primary"
               />
               <button
@@ -185,7 +290,7 @@ export default function TiebaPage() {
                   return (
                     <li key={author.id}>
                       <div
-                        className={`flex items-center gap-1 rounded-xl px-2 py-2 ${
+                        className={`flex items-start gap-1 rounded-xl px-2 py-2 ${
                           active ? "bg-muted" : "hover:bg-canvas"
                         }`}
                       >
@@ -194,8 +299,26 @@ export default function TiebaPage() {
                           onClick={() => void onSelect(author.id)}
                           className="min-w-0 flex-1 text-left"
                         >
-                          <p className="truncate text-sm font-semibold text-ink">{author.name || author.tieba_uid}</p>
-                          <p className="truncate text-xs text-ink/45">UID {author.tieba_uid}</p>
+                          <p className="truncate text-sm font-semibold text-ink">
+                            {author.pinned ? (
+                              <span className="mr-1 text-amber-500" title="已置顶">
+                                ★
+                              </span>
+                            ) : null}
+                            {author.name || author.tieba_uid}
+                          </p>
+                          <p className="truncate text-xs text-ink/45">{author.post_count} 帖</p>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void onPin(author)}
+                          className={`rounded-lg px-2 py-1 text-xs hover:bg-white ${
+                            author.pinned ? "text-amber-600" : "text-ink/45 hover:text-ink/70"
+                          }`}
+                          title={author.pinned ? "取消置顶" : "置顶"}
+                        >
+                          {author.pinned ? "取消置顶" : "置顶"}
                         </button>
                         <button
                           type="button"
@@ -223,9 +346,22 @@ export default function TiebaPage() {
               <p className="text-xs text-ink/45">
                 {selected?.last_synced_at ? `最近刷新：${selected.last_synced_at}` : "尚未刷新"}
                 {postsLoaded ? ` · 共 ${posts.length} 条` : ""}
+                {forumFilter || titleSearch.trim()
+                  ? ` · 当前显示 ${filteredPosts.length} 条`
+                  : ""}
               </p>
             </div>
-            <div className="flex gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                value={titleSearch}
+                onChange={(event) => {
+                  setTitleSearch(event.target.value);
+                  setPage(1);
+                }}
+                disabled={!selected}
+                placeholder="搜索标题"
+                className="h-9 w-44 rounded-lg border border-line px-2.5 text-sm outline-none focus:border-primary disabled:opacity-50 sm:w-56"
+              />
               <button
                 type="button"
                 disabled={!selected || busy}
@@ -244,16 +380,110 @@ export default function TiebaPage() {
               </button>
             </div>
           </div>
-          <div className="overflow-x-auto">
+
+          {selected && postsLoaded && forumStats.length > 0 ? (
+            <div className="border-b border-line px-4 py-3">
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <p className="text-xs font-semibold text-ink/55">所在贴吧统计</p>
+                {forumFilter ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setForumFilter(null);
+                      setPage(1);
+                    }}
+                    className="text-xs text-primary hover:underline"
+                  >
+                    清除筛选
+                  </button>
+                ) : null}
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {forumStats.map((item) => {
+                  const active = forumFilter === item.name;
+                  return (
+                    <button
+                      key={item.name}
+                      type="button"
+                      onClick={() => {
+                        setForumFilter((current) => (current === item.name ? null : item.name));
+                        setPage(1);
+                      }}
+                      className={`rounded-lg border px-2.5 py-1.5 text-left text-xs transition ${
+                        active
+                          ? "border-primary bg-primary/5 text-primary"
+                          : "border-line bg-canvas text-ink/75 hover:border-ink/25"
+                      }`}
+                    >
+                      <span className="font-semibold">{item.name}</span>
+                      <span className="ml-1.5 text-ink/45">
+                        {item.count} 帖 · 浏览 {formatCount(item.views)}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          ) : null}
+
+          {/* Mobile cards */}
+          <div className="divide-y divide-line md:hidden">
+            {!selected ? (
+              <p className="px-4 py-10 text-center text-sm text-ink/45">选择上方作者查看作品</p>
+            ) : !postsLoaded ? (
+              <p className="px-4 py-10 text-center text-sm text-ink/45">正在加载…</p>
+            ) : filteredPosts.length === 0 ? (
+              <p className="px-4 py-10 text-center text-sm text-ink/45">
+                {posts.length === 0
+                  ? "暂无作品，点击「刷新作品」抓取"
+                  : "没有匹配的作品，试试改搜索词或清除贴吧筛选"}
+              </p>
+            ) : (
+              paged.rows.map((post) => (
+                <div key={post.id} className="space-y-2.5 p-4">
+                  <a
+                    href={post.url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="block text-sm font-semibold leading-5 text-primary hover:underline"
+                  >
+                    {post.title || post.tid}
+                  </a>
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-ink/60">
+                    <span className="rounded-md bg-muted px-2 py-0.5 font-medium text-ink/80">
+                      {post.forum_name || "未知贴吧"}
+                    </span>
+                    <span className="tabular-nums">{formatTime(post.published_at)}</span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-2 rounded-xl bg-canvas px-3 py-2 text-center">
+                    <div>
+                      <p className="text-[11px] text-ink/45">浏览量</p>
+                      <p className="mt-0.5 text-xs font-bold text-ink tabular-nums">{formatCount(post.view_count)}</p>
+                    </div>
+                    <div>
+                      <p className="text-[11px] text-ink/45">日增</p>
+                      <p className="mt-0.5 text-xs font-bold text-ink tabular-nums">{formatDelta(post.delta)}</p>
+                    </div>
+                    <div>
+                      <p className="text-[11px] text-ink/45">回复</p>
+                      <p className="mt-0.5 text-xs font-bold text-ink tabular-nums">{formatCount(post.reply_count)}</p>
+                    </div>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+
+          <div className="hidden overflow-x-auto md:block">
             <table className="w-full min-w-[960px] text-left text-sm">
               <thead className="bg-canvas text-ink/50">
                 <tr>
                   <th className="px-4 py-3 font-semibold">标题</th>
                   <th className="whitespace-nowrap px-4 py-3 font-semibold">所在贴吧</th>
-                  <th className="whitespace-nowrap px-4 py-3 font-semibold">浏览量</th>
-                  <th className="whitespace-nowrap px-4 py-3 font-semibold">日增</th>
-                  <th className="whitespace-nowrap px-4 py-3 font-semibold">回复</th>
-                  <th className="whitespace-nowrap px-4 py-3 font-semibold">发布时间</th>
+                  <SortHeader label="浏览量" sortKey="view_count" tableSort={tableSort} onSort={onSort} />
+                  <SortHeader label="日增" sortKey="delta" tableSort={tableSort} onSort={onSort} />
+                  <SortHeader label="回复" sortKey="reply_count" tableSort={tableSort} onSort={onSort} />
+                  <SortHeader label="发布时间" sortKey="published_at" tableSort={tableSort} onSort={onSort} />
                 </tr>
               </thead>
               <tbody>
@@ -265,10 +495,12 @@ export default function TiebaPage() {
                   </tr>
                 ) : !postsLoaded ? (
                   <TableLoading colSpan={6} />
-                ) : posts.length === 0 ? (
+                ) : filteredPosts.length === 0 ? (
                   <tr>
                     <td colSpan={6} className="px-4 py-10 text-center text-ink/45">
-                      暂无作品，点击「刷新作品」抓取
+                      {posts.length === 0
+                        ? "暂无作品，点击「刷新作品」抓取"
+                        : "没有匹配的作品，试试改搜索词或清除贴吧筛选"}
                     </td>
                   </tr>
                 ) : (
@@ -295,7 +527,7 @@ export default function TiebaPage() {
               </tbody>
             </table>
           </div>
-          {selected && postsLoaded && posts.length > 0 ? (
+          {selected && postsLoaded && filteredPosts.length > 0 ? (
             <div className="border-t border-line px-4 py-3">
               <TablePager
                 page={paged.page}

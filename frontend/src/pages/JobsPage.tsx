@@ -170,7 +170,70 @@ export default function JobsPage() {
         />
       </div>
       <div className="overflow-hidden rounded-2xl border border-line bg-white">
-        <div className="overflow-x-auto">
+        {/* Mobile cards */}
+        <div className="divide-y divide-line md:hidden">
+          {!loaded ? (
+            <p className="px-4 py-10 text-center text-sm text-ink/45">正在加载…</p>
+          ) : jobs.length === 0 && !error ? (
+            <p className="px-4 py-10 text-center text-sm text-ink/45">还没有任务。</p>
+          ) : jobs.length > 0 && visible.length === 0 ? (
+            <p className="px-4 py-10 text-center text-sm text-ink/45">没有符合筛选条件的任务。</p>
+          ) : (
+            paged.rows.map((job) => (
+              <div key={job.id} className="space-y-2.5 p-4">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="rounded-md bg-muted px-2 py-0.5 text-xs font-semibold text-ink">
+                      {typeName[job.type] ?? job.type}
+                    </span>
+                    <Link
+                      to={`/jobs/${job.id}`}
+                      className={`inline-flex rounded-full px-2.5 py-0.5 text-xs font-medium ${statusClass(job.status)}`}
+                    >
+                      {taskStatus(job)}
+                    </Link>
+                  </div>
+                  <span className="text-xs text-ink/50 tabular-nums">{formatTime(job.created_at)}</span>
+                </div>
+                <Link
+                  to={`/jobs/${job.id}`}
+                  className="block truncate text-sm font-semibold text-ink hover:text-primary-dark"
+                >
+                  {directoryText(job)}
+                </Link>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs text-ink/60 tabular-nums">
+                    总数 {job.total} · 成功 {job.succeeded} · 失败 {job.failed}
+                  </span>
+                  <div className="flex items-center gap-3 text-xs font-semibold">
+                    <Link to={`/jobs/${job.id}`} className="text-primary-dark">
+                      详情
+                    </Link>
+                    {job.type === "weibo_post" &&
+                    (job.status === "failed" || job.status === "partial") &&
+                    job.failed > 0 ? (
+                      <button
+                        type="button"
+                        className="text-primary-dark disabled:opacity-50"
+                        disabled={retryingId === job.id}
+                        onClick={() => void retryWeibo(job)}
+                      >
+                        {retryingId === job.id ? "重发中" : "重发"}
+                      </button>
+                    ) : null}
+                    {job.type === "share" && (job.status === "succeeded" || job.status === "partial") ? (
+                      <a href={`/api/jobs/${job.id}/export`} className="text-primary-dark">
+                        导出
+                      </a>
+                    ) : null}
+                  </div>
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+
+        <div className="hidden overflow-x-auto md:block">
           <table className="w-full min-w-[960px] border-collapse text-left text-sm">
             <thead className="bg-canvas text-[12px] text-ink/50">
               <tr>

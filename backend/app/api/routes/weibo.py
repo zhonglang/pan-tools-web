@@ -22,6 +22,12 @@ from app.schemas.weibo_manju import (
 )
 from app.services.baidu_login_sessions import LoginSessionStore
 from app.services.membership import can_use_paid_features
+from app.services.tieba_accounts import (
+    TiebaAccountServiceError,
+    get_account as get_tieba_account,
+    get_primary_valid as get_primary_tieba_account,
+    resolve_post_forum,
+)
 from app.services.weibo import (
     WeiboServiceError,
     check_account,
@@ -141,6 +147,16 @@ def weibo_login_status(
         return WeiboLoginOut(id=item.id, status="expired", nickname=None)
     try:
         profile = fetch_profile(_pan_client(request), polled.cookie)
+        # 点「重新扫码」时必须扫回同一个微博 UID，避免误更新别的号、原号仍失效
+        if item.account_id is not None:
+            target = get_account(session, user.id, item.account_id)
+            if target is None:
+                raise WeiboServiceError("账号不存在")
+            if str(profile["uid"]) != str(target.weibo_uid):
+                raise WeiboServiceError(
+                    f"扫码账号是「{profile['screen_name']}」，"
+                    f"与「{target.screen_name}」不一致，请用原账号重新扫码"
+                )
         upsert_account(
             session,
             user.id,
@@ -226,9 +242,15 @@ def retry_post(
 
 @router.post("/posts", response_model=JobOut, status_code=201)
 async def create_post(
+    request: Request,
     text: str = Form(default=""),
     account_ids: list[int] = Form(default=[]),
     images: list[UploadFile] | None = File(default=None),
+    publish_tieba: bool = Form(default=False),
+    tieba_account_id: int | None = Form(default=None),
+    tieba_forum: str = Form(default=""),
+    tieba_title: str = Form(default=""),
+    tieba_body: str = Form(default=""),
     user: User = Depends(get_current_user),
     session: Session = Depends(get_db),
     now: datetime = Depends(now_utc),
@@ -247,7 +269,53 @@ async def create_post(
         name = Path(upload.filename or "image.jpg").name
         files.append((name, data))
     try:
-        job = create_post_job(session, user.id, list(account_ids), text, files, now)
+        tieba_payload: dict | None = None
+        if publish_tieba:
+            cleaned_title = tieba_title.strip()
+            cleaned_body = tieba_body.strip() or text.strip()
+            if not cleaned_title:
+                raise WeiboServiceError("请填写贴吧标题")
+            if not cleaned_body and not files:
+                raise WeiboServiceError("请填写贴吧正文或添加图片")
+            if tieba_account_id is not None:
+                tieba_account = get_tieba_account(session, user.id, tieba_account_id)
+                if tieba_account is None:
+                    raise WeiboServiceError("贴吧账号不存在")
+                if tieba_account.status != "valid":
+                    raise WeiboServiceError(
+                        f"贴吧「{tieba_account.screen_name or tieba_account.tieba_uid}」已失效，请重新绑定"
+                    )
+            else:
+                tieba_account = get_primary_tieba_account(session, user.id)
+                if tieba_account is None:
+                    raise WeiboServiceError("请先绑定有效的贴吧发帖账号")
+            try:
+                forum = resolve_post_forum(
+                    session,
+                    _pan_client(request),
+                    user.id,
+                    tieba_account,
+                    tieba_forum.strip() or None,
+                )
+            except TiebaAccountServiceError as err:
+                raise WeiboServiceError(str(err)) from err
+            tieba_payload = {
+                "channel": "tieba",
+                "tieba_account_id": tieba_account.id,
+                "forum": forum,
+                "title": cleaned_title,
+                "text": cleaned_body,
+                "image_account_id": 0,
+            }
+        job = create_post_job(
+            session,
+            user.id,
+            list(account_ids),
+            text,
+            files,
+            now,
+            tieba_payload=tieba_payload,
+        )
         session.commit()
     except WeiboServiceError as error:
         session.rollback()
@@ -298,6 +366,10 @@ def create_manju_post(
             weibo_texts=body.weibo_texts,
             now=now,
             tieba=tieba,
+            auto_comment=body.auto_comment,
+            auto_tieba=body.auto_tieba,
+            tieba_forum=body.tieba_forum,
+            tieba_account_id=body.tieba_account_id,
         )
         session.commit()
     except WeiboServiceError as error:

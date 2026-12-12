@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import time
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.adapters.tieba import (
@@ -16,6 +17,7 @@ from app.adapters.tieba import (
 )
 from app.models import Job, TiebaAuthor, TiebaPost, TiebaPostViewDay
 from app.services.stats import SHANGHAI, in_previous_day_window
+from app.services.transfers import publish
 
 TIEBA_AUTHOR_DIR_PREFIX = "tieba-author:"
 
@@ -46,9 +48,22 @@ def list_authors(session: Session, user_id: int) -> list[TiebaAuthor]:
         session.scalars(
             select(TiebaAuthor)
             .where(TiebaAuthor.user_id == user_id)
-            .order_by(TiebaAuthor.id.desc())
+            .order_by(TiebaAuthor.pinned.desc(), TiebaAuthor.id.desc())
         ).all()
     )
+
+
+def list_authors_with_counts(
+    session: Session, user_id: int
+) -> list[tuple[TiebaAuthor, int]]:
+    rows = session.execute(
+        select(TiebaAuthor, func.count(TiebaPost.id))
+        .outerjoin(TiebaPost, TiebaPost.author_id == TiebaAuthor.id)
+        .where(TiebaAuthor.user_id == user_id)
+        .group_by(TiebaAuthor.id)
+        .order_by(TiebaAuthor.pinned.desc(), TiebaAuthor.id.desc())
+    ).all()
+    return [(author, int(count or 0)) for author, count in rows]
 
 
 def get_author(session: Session, user_id: int, author_id: int) -> TiebaAuthor | None:
@@ -56,6 +71,27 @@ def get_author(session: Session, user_id: int, author_id: int) -> TiebaAuthor | 
     if author is None or author.user_id != user_id:
         return None
     return author
+
+
+def set_author_pinned(
+    session: Session, user_id: int, author_id: int, pinned: bool
+) -> TiebaAuthor:
+    author = get_author(session, user_id, author_id)
+    if author is None:
+        raise TiebaServiceError("作者不存在")
+    author.pinned = bool(pinned)
+    author.updated_at = datetime.now(timezone.utc)
+    session.flush()
+    return author
+
+
+def author_post_count(session: Session, author_id: int) -> int:
+    return int(
+        session.scalar(
+            select(func.count()).select_from(TiebaPost).where(TiebaPost.author_id == author_id)
+        )
+        or 0
+    )
 
 
 def add_author(session: Session, user_id: int, query: str, client) -> TiebaAuthor:
@@ -189,6 +225,39 @@ def upsert_posts_from_fetch(
     session.flush()
 
 
+def upsert_view_days_for_author(
+    session: Session,
+    author: TiebaAuthor,
+    *,
+    stat_date: date,
+) -> None:
+    author_posts = list(
+        session.scalars(select(TiebaPost).where(TiebaPost.author_id == author.id)).all()
+    )
+    existing_days = {
+        row.post_id: row
+        for row in session.scalars(
+            select(TiebaPostViewDay).where(
+                TiebaPostViewDay.post_id.in_([post.id for post in author_posts] or [-1]),
+                TiebaPostViewDay.stat_date == stat_date,
+            )
+        ).all()
+    }
+    for post in author_posts:
+        row = existing_days.get(post.id)
+        if row is None:
+            session.add(
+                TiebaPostViewDay(
+                    post_id=post.id,
+                    stat_date=stat_date,
+                    view_count=post.view_count,
+                )
+            )
+        else:
+            row.view_count = post.view_count
+    session.flush()
+
+
 def refresh_author_posts(
     session: Session,
     user_id: int,
@@ -213,7 +282,12 @@ def refresh_author_posts(
         author.avatar_url = info.avatar_url or author.avatar_url
         if info.name:
             author.name = info.name
+    if info.tieba_uid and info.tieba_uid.isdigit() and author.tieba_uid != info.tieba_uid:
+        author.tieba_uid = info.tieba_uid
     upsert_posts_from_fetch(session, author, posts, now=now)
+    # 手动刷新记下「当天」基线；同日多次刷新只更新该日行。
+    today = _aware(now).astimezone(SHANGHAI).date()
+    upsert_view_days_for_author(session, author, stat_date=today)
     return author
 
 
@@ -309,55 +383,56 @@ def execute_tieba_sync(
     moment = _aware(now)
     job.status = "running"
     job.updated_at = moment
+    # Commit before network I/O so other workers/jobs are not blocked by a long transaction.
+    publish(session)
     author_id = parse_author_id_from_directory(job.directory or "")
     author = session.get(TiebaAuthor, author_id) if author_id else None
     if author is None:
         job.status = "failed"
         job.error = "作者不存在"
         job.updated_at = moment
+        publish(session)
         return
     info = _author_info_from_row(author)
+    author_pk = author.id
+    # End the read transaction before HTTP; otherwise the connection stays
+    # "idle in transaction" for the whole scrape and can block/lock the pool.
+    publish(session)
+
+    last_beat = time.monotonic()
+
+    def _heartbeat_sleep(seconds: float) -> None:
+        nonlocal last_beat
+        sleeper(seconds)
+        now_mono = time.monotonic()
+        if now_mono - last_beat >= 60:
+            job.updated_at = datetime.now(timezone.utc)
+            publish(session)
+            last_beat = now_mono
+
     try:
-        posts = iter_posts(client, info, limit=POST_SOFT_LIMIT, sleeper=sleeper)
+        posts = iter_posts(
+            client, info, limit=POST_SOFT_LIMIT, sleeper=_heartbeat_sleep
+        )
+        author = session.get(TiebaAuthor, author_pk)
+        if author is None:
+            raise TiebaServiceError("作者不存在")
         upsert_posts_from_fetch(session, author, posts, now=moment)
         if info.portrait and info.home_url:
             author.home_url = info.home_url
             author.avatar_url = info.avatar_url or author.avatar_url
+        if info.tieba_uid and info.tieba_uid.isdigit() and author.tieba_uid != info.tieba_uid:
+            author.tieba_uid = info.tieba_uid
         local = moment.astimezone(SHANGHAI)
-        stat_date = local.date() - timedelta(days=1)
-        author_posts = list(
-            session.scalars(
-                select(TiebaPost).where(TiebaPost.author_id == author.id)
-            ).all()
+        # 日结任务写入「昨天」快照，供次日日增对比。
+        upsert_view_days_for_author(
+            session, author, stat_date=local.date() - timedelta(days=1)
         )
-        existing_days = {
-            row.post_id: row
-            for row in session.scalars(
-                select(TiebaPostViewDay).where(
-                    TiebaPostViewDay.post_id.in_(
-                        [post.id for post in author_posts] or [-1]
-                    ),
-                    TiebaPostViewDay.stat_date == stat_date,
-                )
-            ).all()
-        }
-        for post in author_posts:
-            row = existing_days.get(post.id)
-            if row is None:
-                session.add(
-                    TiebaPostViewDay(
-                        post_id=post.id,
-                        stat_date=stat_date,
-                        view_count=post.view_count,
-                    )
-                )
-            else:
-                row.view_count = post.view_count
-        session.flush()
         job.status = "succeeded"
         job.error = None
     except Exception as error:
         job.status = "failed"
         message = str(error).strip() or "贴吧同步失败"
         job.error = message[:500]
-    job.updated_at = moment
+    job.updated_at = datetime.now(timezone.utc)
+    publish(session)

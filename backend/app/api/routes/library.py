@@ -46,8 +46,10 @@ def _out(item: LibraryItem) -> LibraryItemOut:
         latest_episode=item.latest_episode,
         previous_episode=item.previous_episode,
         xunlei_url=item.xunlei_url,
+        xunlei_url_backup=item.xunlei_url_backup or "",
         quark_url=item.quark_url,
         baidu_url=item.baidu_url,
+        created_at=item.created_at.isoformat() if item.created_at else None,
         updated_at=item.updated_at.isoformat() if item.updated_at else None,
     )
 

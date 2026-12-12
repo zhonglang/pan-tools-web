@@ -26,6 +26,7 @@ class LibraryItem(Base):
     latest_episode: Mapped[int | None] = mapped_column(Integer, nullable=True)
     previous_episode: Mapped[int | None] = mapped_column(Integer, nullable=True)
     xunlei_url: Mapped[str] = mapped_column(Text, default="")
+    xunlei_url_backup: Mapped[str] = mapped_column(Text, default="")
     quark_url: Mapped[str] = mapped_column(Text, default="")
     baidu_url: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(

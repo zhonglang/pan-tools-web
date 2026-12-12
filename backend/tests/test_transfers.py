@@ -358,6 +358,82 @@ def test_delete_batch_sends_all_paths_once(client):
     assert root.json()["detail"] == "不能操作根目录"
 
 
+def test_delete_returns_baidu_risk_verify_payload(client):
+    register(client)
+    account_id = bind(client)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/api/gettemplatevariable"):
+            return httpx.Response(200, json={"errno": 0, "result": {"bdstoken": "bd-token"}})
+        if path.endswith("/api/filemanager"):
+            return httpx.Response(
+                200,
+                json={
+                    "errno": 132,
+                    "authwidget": {
+                        "saferand": "rand-x",
+                        "safesign": "sign-x",
+                        "safetpl": "filemanager",
+                    },
+                },
+            )
+        if path.endswith("/api/authwidget") and request.url.params.get("method") == "get":
+            return httpx.Response(
+                200,
+                json={
+                    "errno": 0,
+                    "data": {"sms": "155*****862", "support_type": ["sms"]},
+                },
+            )
+        raise AssertionError(str(request.url))
+
+    install(client, handler)
+    deleted = client.post(
+        f"/api/accounts/{account_id}/files/delete",
+        json={"path": "/测试/小文件.txt"},
+    )
+    assert deleted.status_code == 422
+    detail = deleted.json()["detail"]
+    assert detail["code"] == "baidu_risk_verify"
+    assert detail["authwidget"]["saferand"] == "rand-x"
+    assert detail["channels"]["sms"] == "155*****862"
+
+    def send_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/api/gettemplatevariable"):
+            return httpx.Response(200, json={"errno": 0, "result": {"bdstoken": "bd-token"}})
+        if path.endswith("/api/authwidget") and request.url.params.get("method") == "send":
+            assert request.url.params["type"] == "sms"
+            return httpx.Response(200, json={"errno": 0})
+        raise AssertionError(str(request.url))
+
+    install(client, send_handler)
+    sent = client.post(
+        f"/api/accounts/{account_id}/baidu/risk-verify/send",
+        json={"authwidget": detail["authwidget"], "type": "sms"},
+    )
+    assert sent.status_code == 200
+    assert sent.json() == {"ok": True}
+
+    def check_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/api/gettemplatevariable"):
+            return httpx.Response(200, json={"errno": 0, "result": {"bdstoken": "bd-token"}})
+        if path.endswith("/api/authwidget") and request.url.params.get("method") == "check":
+            assert request.url.params["vcode"] == "654321"
+            return httpx.Response(200, json={"errno": 0})
+        raise AssertionError(str(request.url))
+
+    install(client, check_handler)
+    checked = client.post(
+        f"/api/accounts/{account_id}/baidu/risk-verify/check",
+        json={"authwidget": detail["authwidget"], "vcode": "654321", "type": "sms"},
+    )
+    assert checked.status_code == 200
+    assert checked.json() == {"ok": True}
+
+
 def test_folder_download_returns_a_zip(client):
     import io
     import zipfile
@@ -585,3 +661,196 @@ def test_job_list_shows_created_transfers(client):
     assert rows[0]["directory"] == "/"
     assert rows[0]["total"] == 1
     assert rows[0]["type"] == "transfer"
+
+
+def test_move_files_supports_single_and_batch_and_validates_targets(client):
+    from urllib.parse import parse_qs
+
+    register(client)
+    account_id = bind(client)
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "gettemplatevariable" in url:
+            return httpx.Response(200, json={"errno": 0, "result": {"bdstoken": "bd-token"}})
+        if "filemanager" in url and request.url.params["opera"] == "move":
+            form = parse_qs(request.content.decode())
+            seen["filelist"] = json.loads(form["filelist"][0])
+            return httpx.Response(200, json={"errno": 0})
+        raise AssertionError(url)
+
+    install(client, handler)
+
+    moved = client.post(
+        f"/api/accounts/{account_id}/files/move",
+        json={"paths": ["/目录A/甲.mp4", "/目录A/子目录"], "dest": "/目标", "source_dir": "/目录A"},
+    )
+    assert moved.status_code == 200
+    assert moved.json() == {"ok": True}
+    assert seen["filelist"] == [
+        {"path": "/目录A/甲.mp4", "dest": "/目标", "newname": "甲.mp4"},
+        {"path": "/目录A/子目录", "dest": "/目标", "newname": "子目录"},
+    ]
+
+    same_dir = client.post(
+        f"/api/accounts/{account_id}/files/move",
+        json={"paths": ["/目录A/甲.mp4"], "dest": "/目录A", "source_dir": "/目录A"},
+    )
+    assert same_dir.status_code == 422
+    assert same_dir.json()["detail"] == "目标目录与当前目录相同"
+
+    into_self = client.post(
+        f"/api/accounts/{account_id}/files/move",
+        json={"paths": ["/目录A/子目录"], "dest": "/目录A/子目录/下级"},
+    )
+    assert into_self.status_code == 422
+    assert into_self.json()["detail"] == "不能移动到自身或子目录"
+
+    root_src = client.post(
+        f"/api/accounts/{account_id}/files/move",
+        json={"paths": ["/"], "dest": "/目标"},
+    )
+    assert root_src.status_code == 422
+    assert root_src.json()["detail"] == "不能操作根目录"
+
+
+def test_move_files_returns_duplicate_and_risk_verify_errors(client):
+    register(client)
+    account_id = bind(client)
+    mode = {"case": "dup"}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/api/gettemplatevariable"):
+            return httpx.Response(200, json={"errno": 0, "result": {"bdstoken": "bd-token"}})
+        if path.endswith("/api/filemanager") and request.url.params.get("opera") == "move":
+            if mode["case"] == "dup":
+                return httpx.Response(200, json={"errno": -33})
+            return httpx.Response(
+                200,
+                json={
+                    "errno": 132,
+                    "authwidget": {
+                        "saferand": "rand-1",
+                        "safesign": "sign-1",
+                        "safetpl": "filemanager",
+                    },
+                },
+            )
+        if path.endswith("/api/authwidget"):
+            return httpx.Response(200, json={"errno": 0, "data": {"sms": "138****0000"}})
+        raise AssertionError(str(request.url))
+
+    install(client, handler)
+    dup = client.post(
+        f"/api/accounts/{account_id}/files/move",
+        json={"paths": ["/甲.mp4"], "dest": "/目标"},
+    )
+    assert dup.status_code == 422
+    assert dup.json()["detail"] == "目标目录已存在同名文件或文件夹"
+
+    mode["case"] = "risk"
+    risk = client.post(
+        f"/api/accounts/{account_id}/files/move",
+        json={"paths": ["/甲.mp4"], "dest": "/目标"},
+    )
+    assert risk.status_code == 422
+    assert risk.json()["detail"]["code"] == "baidu_risk_verify"
+
+
+def test_search_files_route_returns_recursive_entries_with_location(client):
+    register(client)
+    account_id = bind(client)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/api/search"):
+            assert request.url.params["dir"] == "/漫剧"
+            assert request.url.params["key"] == "封面"
+            assert request.url.params["recursion"] == "1"
+            return httpx.Response(
+                200,
+                json={
+                    "errno": 0,
+                    "has_more": 0,
+                    "list": [
+                        {
+                            "server_filename": "封面.jpg",
+                            "path": "/漫剧/001/封面.jpg",
+                            "isdir": 0,
+                            "size": 256,
+                            "server_ctime": 1700000000,
+                            "server_mtime": 1700000001,
+                            "fs_id": 123,
+                        }
+                    ],
+                },
+            )
+        raise AssertionError(str(request.url))
+
+    install(client, handler)
+    resp = client.get(
+        f"/api/accounts/{account_id}/files/search",
+        params={"dir": "/漫剧", "q": "封面"},
+    )
+    assert resp.status_code == 200
+    assert resp.json() == [
+        {
+            "name": "封面.jpg",
+            "path": "/漫剧/001/封面.jpg",
+            "is_dir": False,
+            "size": 256,
+            "created_at": 1700000000,
+            "modified_at": 1700000001,
+            "fs_id": 123,
+            "location": "/漫剧/001",
+        }
+    ]
+
+
+def test_copy_files_batch_copies_multiple_items_and_auto_renames(client):
+    from urllib.parse import parse_qs
+
+    register(client)
+    account_id = bind(client)
+    seen: list[list[dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/api/gettemplatevariable"):
+            return httpx.Response(200, json={"errno": 0, "result": {"bdstoken": "bd-token"}})
+        if path.endswith("/api/filemanager") and request.url.params.get("opera") == "copy":
+            form = parse_qs(request.content.decode())
+            filelist = json.loads(form["filelist"][0])
+            seen.append(filelist)
+            if filelist[0]["newname"] == "甲.mp4":
+                return httpx.Response(200, json={"errno": -33})
+            return httpx.Response(200, json={"errno": 0})
+        raise AssertionError(str(request.url))
+
+    install(client, handler)
+    resp = client.post(
+        f"/api/accounts/{account_id}/files/copy-batch",
+        json={
+            "items": [
+                {"path": "/源/甲.mp4", "fs_id": 1, "name": "甲.mp4", "is_dir": False},
+                {"path": "/源/乙目录", "fs_id": 2, "name": "乙目录", "is_dir": True},
+            ],
+            "dest": "/目标",
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["succeeded"] == 2
+    assert body["failed"] == 0
+    assert [row["name"] for row in body["results"]] == ["甲(1).mp4", "乙目录"]
+
+    blocked = client.post(
+        f"/api/accounts/{account_id}/files/copy-batch",
+        json={
+            "items": [{"path": "/源/乙目录", "fs_id": 2, "name": "乙目录", "is_dir": True}],
+            "dest": "/源/乙目录/子目录",
+        },
+    )
+    assert blocked.status_code == 422
+    assert blocked.json()["detail"] == "不能复制到自身或子目录"

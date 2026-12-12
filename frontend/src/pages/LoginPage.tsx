@@ -23,7 +23,7 @@ export default function LoginPage({ onAuthenticated }: LoginPageProps) {
     try {
       const user = await api.login(email, password);
       onAuthenticated(user);
-      navigate("/accounts");
+      navigate("/transfer");
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "登录失败");
     } finally {
@@ -32,7 +32,7 @@ export default function LoginPage({ onAuthenticated }: LoginPageProps) {
   }
 
   return (
-    <AuthFrame title="欢迎回来" subtitle="用邮箱进入。登录后先看到网盘账号。">
+    <AuthFrame title="欢迎回来" subtitle="用邮箱登录，进入网盘管理与自动化工作台。">
       <form className="space-y-4" onSubmit={onSubmit}>
         <label className="block text-[13px] font-medium text-ink/80">
           邮箱

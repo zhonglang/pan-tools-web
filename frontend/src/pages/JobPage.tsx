@@ -209,7 +209,35 @@ export default function JobPage() {
         </div>
       </div>
       <div className="overflow-hidden rounded-2xl border border-line bg-white">
-        <div className="overflow-x-auto">
+        {/* Mobile cards */}
+        <div className="divide-y divide-line md:hidden">
+          {!job && !error ? (
+            <p className="px-4 py-10 text-center text-sm text-ink/45">正在加载…</p>
+          ) : job && job.items.length === 0 ? (
+            <p className="px-4 py-10 text-center text-sm text-ink/45">这个任务没有条目。</p>
+          ) : job && job.items.length > 0 && visible.length === 0 ? (
+            <p className="px-4 py-10 text-center text-sm text-ink/45">没有符合筛选条件的条目。</p>
+          ) : (
+            paged.rows.map((item) => (
+              <div key={item.id} className="space-y-2 p-4">
+                <div className="flex items-center justify-between gap-2">
+                  <span className={`inline-flex rounded-full px-2.5 py-0.5 text-xs font-medium ${statusClass(item.status)}`}>
+                    {itemStatus(item.status, job?.type ?? "transfer")}
+                  </span>
+                  <span className="text-xs text-ink/45 tabular-nums">重试 {item.attempts} 次</span>
+                </div>
+                <p className="break-all text-sm font-medium text-ink">{itemLabel(item.input_text)}</p>
+                {item.error || item.result ? (
+                  <p className={`break-all rounded-lg px-2.5 py-1.5 text-xs ${item.error ? "bg-red-50 text-danger" : "bg-canvas text-ink/70"}`}>
+                    {item.error ?? item.result}
+                  </p>
+                ) : null}
+              </div>
+            ))
+          )}
+        </div>
+
+        <div className="hidden overflow-x-auto md:block">
           <table className="w-full min-w-[760px] border-collapse text-left text-sm">
             <thead className="bg-canvas text-[12px] text-ink/50">
               <tr>

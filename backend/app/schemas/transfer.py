@@ -26,6 +26,10 @@ class DirEntryOut(BaseModel):
     fs_id: int | None = None
 
 
+class SearchEntryOut(DirEntryOut):
+    location: str | None = None
+
+
 class FilePathIn(BaseModel):
     path: str = Field(min_length=1, max_length=1024)
 
@@ -54,6 +58,23 @@ class OkOut(BaseModel):
     ok: bool = True
 
 
+class BaiduRiskAuthWidgetIn(BaseModel):
+    saferand: str = Field(min_length=1, max_length=128)
+    safesign: str = Field(min_length=1, max_length=128)
+    safetpl: str = Field(default="filemanager", min_length=1, max_length=64)
+
+
+class BaiduRiskVerifySendIn(BaseModel):
+    authwidget: BaiduRiskAuthWidgetIn
+    type: str = Field(default="sms", min_length=1, max_length=16)
+
+
+class BaiduRiskVerifyCheckIn(BaseModel):
+    authwidget: BaiduRiskAuthWidgetIn
+    vcode: str = Field(min_length=4, max_length=12)
+    type: str = Field(default="sms", min_length=1, max_length=16)
+
+
 class CopyIn(BaseModel):
     path: str = Field(min_length=1, max_length=1024)
     fs_id: int | None = None
@@ -73,3 +94,21 @@ class CopyOut(BaseModel):
     succeeded: int
     failed: int
     results: list[CopyTargetResultOut]
+
+
+class CopyBatchItemIn(BaseModel):
+    path: str = Field(min_length=1, max_length=1024)
+    fs_id: int | None = None
+    name: str = Field(min_length=1, max_length=255)
+    is_dir: bool = False
+
+
+class CopyBatchIn(BaseModel):
+    items: list[CopyBatchItemIn] = Field(min_length=1, max_length=100)
+    dest: str = Field(min_length=1, max_length=1024)
+
+
+class MoveIn(BaseModel):
+    paths: list[str] = Field(min_length=1, max_length=500)
+    dest: str = Field(min_length=1, max_length=1024)
+    source_dir: str | None = Field(default=None, max_length=1024)

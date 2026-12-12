@@ -94,7 +94,66 @@ export default function DownloadsPage() {
       <PageHeader title="下载记录" description="每次目录下载都记在这里。正在进行的任务可以看进度，也可以取消。" />
       {error ? <p className="alert mb-4">{error}</p> : null}
       <div className="overflow-hidden rounded-2xl border border-line bg-white">
-        <div className="overflow-x-auto">
+        {/* Mobile cards */}
+        <div className="divide-y divide-line md:hidden">
+          {!loaded ? (
+            <p className="px-4 py-10 text-center text-sm text-ink/45">正在加载…</p>
+          ) : tasks.length === 0 && !error ? (
+            <p className="px-4 py-10 text-center text-sm text-ink/45">还没有下载记录。</p>
+          ) : (
+            paged.rows.map((task) => {
+              const percent = task.bytes_total > 0 ? Math.min(100, Math.round((task.bytes_done / task.bytes_total) * 100)) : 0;
+              return (
+                <div key={task.id} className="space-y-2.5 p-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className={`inline-flex rounded-full px-2.5 py-0.5 text-xs font-medium ${statusClass(task.status)}`}>
+                      {statusLabel(task)}
+                    </span>
+                    <span className="text-xs text-ink/50 tabular-nums">{formatTime(task.created_at)}</span>
+                  </div>
+                  <p className="break-all text-sm font-bold text-ink">{task.name}</p>
+                  <p className="truncate text-xs text-ink/55">路径：{task.path}</p>
+                  {task.directory ? (
+                    <p className="truncate text-xs text-ink/50">本地：{task.directory}</p>
+                  ) : null}
+                  {task.status === "running" && task.phase === "list" ? (
+                    <p className="text-xs text-ink/60">正在统计大小…</p>
+                  ) : task.status === "running" ? (
+                    <div>
+                      <div className="h-1.5 overflow-hidden rounded-full bg-muted">
+                        <div className="h-full rounded-full bg-primary" style={{ width: `${percent}%` }} />
+                      </div>
+                      <p className="mt-1 text-xs text-ink/65 tabular-nums">
+                        {formatBytes(task.bytes_done)} / {formatBytes(task.bytes_total)} · {task.files_done}/{task.files_total}
+                        {task.current_name ? ` · ${task.current_name}` : ""}
+                      </p>
+                    </div>
+                  ) : (
+                    <p className="text-xs text-ink/60 tabular-nums">
+                      完成文件：{task.files_done}/{task.files_total || task.files_done}
+                    </p>
+                  )}
+                  {task.status === "failed" && task.error ? (
+                    <p className="rounded-lg bg-red-50 px-2.5 py-1.5 text-xs text-danger">{task.error}</p>
+                  ) : null}
+                  {task.status === "running" ? (
+                    <div className="flex justify-end">
+                      <button
+                        type="button"
+                        onClick={() => void cancelDownload(task.id)}
+                        className="rounded-lg border border-red-200 px-3 py-1 text-xs font-semibold text-danger"
+                      >
+                        取消下载
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        <div className="hidden overflow-x-auto md:block">
           <table className="w-full min-w-[980px] border-collapse text-left text-sm">
             <thead className="bg-canvas text-[12px] text-ink/50">
               <tr>

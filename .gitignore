@@ -26,3 +26,6 @@ frontend/.vite/
 *.swp
 .DS_Store
 Thumbs.db
+
+# Runtime data
+backend/data/
