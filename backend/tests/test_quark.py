@@ -671,47 +671,31 @@ def test_quark_move_many_posts_file_move_and_waits_task():
     assert seen["task_id"] == "t-move"
 
 
-def test_quark_search_uses_native_api_at_root_and_bfs_in_subdir():
+def test_quark_search_only_searches_current_directory():
+    called_pdirs: list[str] = []
+
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
-        if path.endswith("/file/search"):
-            assert request.url.params["q"] == "漫剧"
-            return httpx.Response(
-                200,
-                json={
-                    "status": 200,
-                    "data": {
-                        "list": [
-                            {"fid": "f-root", "file_name": "热门漫剧.jpg", "file_type": 1, "size": 512}
-                        ]
-                    },
-                },
-            )
         if path.endswith("/file/sort"):
             pdir = request.url.params["pdir_fid"]
+            called_pdirs.append(pdir)
             if pdir == "dir-a":
                 return httpx.Response(
                     200,
                     json={
                         "status": 200,
-                        "data": {"list": [{"fid": "dir-b", "file_name": "子目录", "file_type": 0}]},
-                    },
-                )
-            if pdir == "dir-b":
-                return httpx.Response(
-                    200,
-                    json={
-                        "status": 200,
                         "data": {
-                            "list": [{"fid": "f-sub", "file_name": "漫剧01.mp4", "file_type": 1, "size": 900}]
+                            "list": [
+                                {"fid": "dir-b", "file_name": "子目录", "file_type": 0},
+                                {"fid": "f-hit", "file_name": "热门漫剧01.mp4", "file_type": 1, "size": 900},
+                                {"fid": "f-miss", "file_name": "其他文件.txt", "file_type": 1, "size": 100},
+                            ]
                         },
                     },
                 )
         raise AssertionError(str(request.url))
 
     adapter = adapter_for("quark", client_for(handler))
-    root_rows = adapter.search(COOKIE, "/", "漫剧")
-    assert len(root_rows) == 1 and root_rows[0].path == "/f-root"
-    sub_rows = adapter.search(COOKIE, "/dir-a", "漫剧")
-    assert len(sub_rows) == 1 and sub_rows[0].path == "/f-sub"
-    assert sub_rows[0].location == "子目录"
+    rows = adapter.search(COOKIE, "/dir-a", "漫剧")
+    assert called_pdirs == ["dir-a"]
+    assert [row.path for row in rows] == ["/f-hit"]

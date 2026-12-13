@@ -544,7 +544,7 @@ export default function TransferPage({ user }: { user: User }) {
   }, [hasRunningUploads]);
 
   const activeSearch = keyword.trim();
-  const recursiveSearch = account?.provider !== "xunlei";
+  const recursiveSearch = account?.provider === "baidu";
   const remoteSearchQuery = recursiveSearch ? activeSearch : "";
   const searchComposing = useRef(false);
 
