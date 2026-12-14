@@ -435,6 +435,10 @@ export const api = {
       method: "PUT",
       body: JSON.stringify(payload),
     }),
+  weiboManjuCodes: () =>
+    request<{ configured: boolean; codes: { code: string; name: string }[] }>(
+      "/api/weibo/manju/codes",
+    ),
   generateWeiboManju: (title: string, accountCount: number) =>
     request<{ weibo_texts: string[]; tieba: { title: string; body: string } }>(
       "/api/weibo/manju/generate",

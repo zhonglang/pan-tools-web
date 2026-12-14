@@ -293,6 +293,67 @@ def list_code_image_entries(
     ]
 
 
+def _code_sort_key(code: str) -> tuple[int, int, str]:
+    if code.isdigit():
+        return (0, int(code), code)
+    return (1, 0, code)
+
+
+def list_available_codes(session: Session, client, user_id: int) -> dict:
+    source = get_image_source(session, user_id)
+    if source is None:
+        return {"configured": False, "codes": []}
+    pan_account = get_for_user(session, user_id, source.account_id)
+    if pan_account is None:
+        raise WeiboServiceError("配图网盘账号不存在")
+    if pan_account.status != "valid":
+        raise WeiboServiceError("配图网盘登录已失效，请重新登录")
+    pan_adapter, pan_cookie = _open_pan_adapter(session, client, pan_account)
+    try:
+        children = pan_adapter.list_dir(pan_cookie, source.directory)
+    except PathNotFound as error:
+        raise WeiboServiceError("配图根目录不存在") from error
+    except LoginRejected as error:
+        pan_account.status = "expired"
+        pan_account.updated_at = datetime.now(timezone.utc)
+        raise WeiboServiceError("配图网盘登录已失效，请重新登录") from error
+
+    folder_codes: list[str] = []
+    seen: set[str] = set()
+    for entry in children:
+        if not entry.is_dir:
+            continue
+        code = entry.name.strip()
+        if not code or code in seen:
+            continue
+        seen.add(code)
+        folder_codes.append(code)
+
+    library_rows = list(
+        session.scalars(
+            select(LibraryItem).where(LibraryItem.user_id == user_id)
+        ).all()
+    )
+    by_exact: dict[str, str] = {}
+    by_num: dict[int, str] = {}
+    for row in library_rows:
+        prefix = (row.prefix or "").strip()
+        name = (row.name or "").strip()
+        if not prefix or not name:
+            continue
+        by_exact.setdefault(prefix, name)
+        if prefix.isdigit():
+            by_num.setdefault(int(prefix), name)
+
+    codes: list[dict[str, str]] = []
+    for code in sorted(folder_codes, key=_code_sort_key):
+        name = by_exact.get(code, "")
+        if not name and code.isdigit():
+            name = by_num.get(int(code), "")
+        codes.append({"code": code, "name": name})
+    return {"configured": True, "codes": codes}
+
+
 def download_pan_file(adapter, cookie: str, path: str) -> bytes:
     try:
         stream = adapter.open_download(cookie, path)

@@ -239,3 +239,27 @@ def test_prepare_image_converts_real_heif_when_tools_exist():
     width, height = dims
     assert width >= 1000 or height >= 1000
     assert not (width <= 512 and height <= 512)
+
+
+def test_prepare_image_converts_heif_via_pillow_without_sips_or_ffmpeg(monkeypatch):
+    import io
+
+    from PIL import Image
+    from pillow_heif import register_heif_opener
+
+    register_heif_opener()
+    buf = io.BytesIO()
+    Image.new("RGB", (320, 240), color=(40, 140, 120)).save(buf, format="HEIF")
+    heif_bytes = buf.getvalue()
+    assert is_heif_bytes(heif_bytes)
+    assert not is_uploadable_image(heif_bytes)
+
+    # 模拟 Linux Docker 容器：无 sips 也无 ffmpeg，完全依赖 pillow-heif
+    monkeypatch.setattr("app.adapters.tieba_post.shutil.which", lambda _cmd: None)
+    prepared = prepare_image_for_upload("cover.jpg", heif_bytes)
+    assert prepared is not None
+    name, data, content_type = prepared
+    assert name.endswith(".jpg")
+    assert content_type == "image/jpeg"
+    assert data.startswith(b"\xff\xd8\xff")
+    assert jpeg_dimensions(data) == (320, 240)

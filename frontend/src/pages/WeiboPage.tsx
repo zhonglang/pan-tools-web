@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useNavigate } from "react-router-dom";
-import { api, type LibraryItem, type TiebaAccount, type User, type WeiboAccount } from "../api";
+import { Link, useNavigate } from "react-router-dom";
+import { api, type TiebaAccount, type User, type WeiboAccount } from "../api";
 import ClearableSelect from "../components/ClearableSelect";
 import PageHeader from "../components/PageHeader";
 import UpgradeContact from "../components/UpgradeContact";
@@ -20,6 +20,31 @@ function loginHint(status: string, nickname: string | null) {
 
 type PublishMode = "auto" | "manual";
 type AccountTab = "weibo" | "tieba";
+
+function AccountAvatar({ src, fallback }: { src: string | null; fallback: string }) {
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    setFailed(false);
+  }, [src]);
+
+  if (!src || failed) {
+    return (
+      <div className="grid h-8 w-8 shrink-0 place-items-center rounded-full bg-muted text-xs font-medium text-ink/55">
+        {fallback}
+      </div>
+    );
+  }
+  return (
+    <img
+      src={src}
+      alt=""
+      referrerPolicy="no-referrer"
+      onError={() => setFailed(true)}
+      className="h-8 w-8 shrink-0 rounded-full object-cover"
+    />
+  );
+}
 
 function WeiboLoginDialog({
   accountId,
@@ -249,7 +274,9 @@ export default function WeiboPage({ user }: { user: User }) {
   // Accounts & modals
   const [accounts, setAccounts] = useState<WeiboAccount[]>([]);
   const [tiebaAccounts, setTiebaAccounts] = useState<TiebaAccount[]>([]);
-  const [libraryItems, setLibraryItems] = useState<LibraryItem[]>([]);
+  const [manjuCodes, setManjuCodes] = useState<{ code: string; name: string }[]>([]);
+  const [manjuCodesConfigured, setManjuCodesConfigured] = useState(true);
+  const [manjuCodesError, setManjuCodesError] = useState("");
   const [loading, setLoading] = useState(true);
   const [checkingId, setCheckingId] = useState<number | null>(null);
   const [checkingTiebaId, setCheckingTiebaId] = useState<number | null>(null);
@@ -302,24 +329,36 @@ export default function WeiboPage({ user }: { user: User }) {
 
   const manjuCodeOptions = useMemo(
     () =>
-      [...libraryItems]
-        .sort((a, b) => a.prefix.localeCompare(b.prefix, "zh-CN", { numeric: true }))
-        .map((item) => ({
-          value: item.prefix,
-          label: item.name.trim() ? `${item.prefix} · ${item.name}` : item.prefix,
-        })),
-    [libraryItems],
+      manjuCodes.map((item) => ({
+        value: item.code,
+        label: item.name.trim() ? `${item.code} · ${item.name}` : item.code,
+      })),
+    [manjuCodes],
   );
 
   async function load() {
-    const [rows, tiebaRows, libraryRows] = await Promise.all([
+    const [rows, tiebaRows, codesResult] = await Promise.all([
       api.weiboAccounts(),
       api.tiebaPostAccounts().catch(() => [] as TiebaAccount[]),
-      api.library().catch(() => [] as LibraryItem[]),
+      api
+        .weiboManjuCodes()
+        .then((res) => ({ ok: true as const, data: res }))
+        .catch((caught: unknown) => ({
+          ok: false as const,
+          message: caught instanceof Error ? caught.message : "配图目录读取失败",
+        })),
     ]);
     setAccounts(rows);
     setTiebaAccounts(tiebaRows);
-    setLibraryItems(libraryRows);
+    if (codesResult.ok) {
+      setManjuCodesConfigured(codesResult.data.configured);
+      setManjuCodes(codesResult.data.codes);
+      setManjuCodesError("");
+    } else {
+      setManjuCodesConfigured(true);
+      setManjuCodes([]);
+      setManjuCodesError(codesResult.message);
+    }
     setTiebaAccountId((current) => {
       const valid = tiebaRows.filter((row) => row.status === "valid");
       if (current !== "" && valid.some((row) => row.id === current)) return current;
@@ -674,13 +713,7 @@ export default function WeiboPage({ user }: { user: User }) {
           {accounts.map((account) => (
             <article key={account.id} className="rounded-xl border border-line/80 bg-[#fafdfc] px-3 py-2.5">
               <div className="flex items-center gap-2.5">
-                {account.avatar_url ? (
-                  <img src={account.avatar_url} alt="" className="h-8 w-8 shrink-0 rounded-full object-cover" />
-                ) : (
-                  <div className="grid h-8 w-8 shrink-0 place-items-center rounded-full bg-muted text-xs font-medium text-ink/55">
-                    微
-                  </div>
-                )}
+                <AccountAvatar src={account.avatar_url} fallback="微" />
                 <div className="min-w-0 flex-1">
                   <p className="truncate text-sm font-medium text-ink">{account.screen_name}</p>
                   <p className="mt-0.5 flex items-center gap-1.5 text-xs text-ink/55">
@@ -730,13 +763,7 @@ export default function WeiboPage({ user }: { user: User }) {
           {tiebaAccounts.map((account) => (
             <article key={`tieba-${account.id}`} className="rounded-xl border border-line/80 bg-[#fafdfc] px-3 py-2.5">
               <div className="flex items-center gap-2.5">
-                {account.avatar_url ? (
-                  <img src={account.avatar_url} alt="" className="h-8 w-8 shrink-0 rounded-full object-cover" />
-                ) : (
-                  <div className="grid h-8 w-8 shrink-0 place-items-center rounded-full bg-muted text-xs font-medium text-ink/55">
-                    吧
-                  </div>
-                )}
+                <AccountAvatar src={account.avatar_url} fallback="吧" />
                 <div className="min-w-0 flex-1">
                   <p className="truncate text-sm font-medium text-ink">{account.screen_name || account.tieba_uid}</p>
                   <p className="mt-0.5 flex items-center gap-1.5 text-xs text-ink/55">
@@ -1070,12 +1097,31 @@ export default function WeiboPage({ user }: { user: User }) {
                     options={manjuCodeOptions}
                     value={autoCode.trim() ? autoCode : null}
                     onChange={(next) => setAutoCode(next ?? "")}
-                    placeholder="不选编号（不抽图、不评论）"
+                    placeholder={
+                      !manjuCodesConfigured
+                        ? "未配置配图目录"
+                        : manjuCodesError
+                          ? "配图目录加载失败"
+                          : manjuCodes.length === 0
+                            ? "配图目录下暂无可用编号"
+                            : "不选编号（不抽图、不评论）"
+                    }
                     ariaLabel="资源编号"
                     searchable
                     searchPlaceholder="搜索编号或剧名"
                     triggerClassName="flex h-10 w-full cursor-pointer items-center gap-2 rounded-xl border bg-white px-3"
                   />
+                  {!manjuCodesConfigured ? (
+                    <p className="mt-1 text-xs text-ink/55">
+                      请先在
+                      <Link to="/settings?tab=manju" className="mx-1 font-medium text-primary-dark hover:underline">
+                        系统配置 · 漫剧发布配置
+                      </Link>
+                      中设置配图目录。
+                    </p>
+                  ) : manjuCodesError ? (
+                    <p className="mt-1 text-xs text-danger">{manjuCodesError}</p>
+                  ) : null}
                 </div>
               </div>
 

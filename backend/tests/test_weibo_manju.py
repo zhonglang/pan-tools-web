@@ -1095,3 +1095,76 @@ def test_manju_auto_tieba_only_generates_picks_images_and_executes(client, monke
     assert len(reply_calls) == 1
     assert reply_calls[0]["tid"] == "666"
     get_settings.cache_clear()
+
+
+def test_manju_codes_lists_only_existing_dirs_with_library_names(
+    client, monkeypatch
+):
+    user_id = register(client, email="manju-codes@example.com")
+
+    unconfigured = client.get("/api/weibo/manju/codes")
+    assert unconfigured.status_code == 200, unconfigured.text
+    assert unconfigured.json() == {"configured": False, "codes": []}
+
+    install_fake_pan(
+        monkeypatch,
+        {
+            "/漫剧图": [
+                DirEntry(name="010", path="/漫剧图/010", is_dir=True),
+                DirEntry(name="001", path="/漫剧图/001", is_dir=True),
+                DirEntry(name="099", path="/漫剧图/099", is_dir=True),
+                DirEntry(name="readme.txt", path="/漫剧图/readme.txt", is_dir=False),
+            ]
+        },
+        {},
+    )
+
+    with client.app.state.session_factory() as session:
+        pan_id = add_pan_account(session, user_id, "baidu")
+        seed_image_source(session, user_id, pan_id, "/漫剧图")
+        session.add_all(
+            [
+                LibraryItem(
+                    user_id=user_id,
+                    prefix="001",
+                    name="朝朝入梦",
+                    baidu_url="",
+                    quark_url="",
+                    xunlei_url="",
+                    created_at=NOW,
+                    updated_at=NOW,
+                ),
+                LibraryItem(
+                    user_id=user_id,
+                    prefix="003",
+                    name="不在配图目录的剧",
+                    baidu_url="",
+                    quark_url="",
+                    xunlei_url="",
+                    created_at=NOW,
+                    updated_at=NOW,
+                ),
+                LibraryItem(
+                    user_id=user_id,
+                    prefix="10",
+                    name="第十部剧",
+                    baidu_url="",
+                    quark_url="",
+                    xunlei_url="",
+                    created_at=NOW,
+                    updated_at=NOW,
+                ),
+            ]
+        )
+        session.commit()
+
+    resp = client.get("/api/weibo/manju/codes")
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {
+        "configured": True,
+        "codes": [
+            {"code": "001", "name": "朝朝入梦"},
+            {"code": "010", "name": "第十部剧"},
+            {"code": "099", "name": ""},
+        ],
+    }

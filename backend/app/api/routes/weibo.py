@@ -15,6 +15,8 @@ from app.pans.weibo_login import QrLoginFailed, poll_qr, start_qr
 from app.schemas import JobOut
 from app.schemas.weibo import OkOut, WeiboAccountOut, WeiboLoginOut, WeiboLoginStartIn
 from app.schemas.weibo_manju import (
+    WeiboManjuCodeItemOut,
+    WeiboManjuCodesOut,
     WeiboManjuGenerateIn,
     WeiboManjuGenerateOut,
     WeiboManjuPostIn,
@@ -38,7 +40,11 @@ from app.services.weibo import (
     retry_failed_post,
     upsert_account,
 )
-from app.services.weibo_manju import create_manju_post_job, generate_copy
+from app.services.weibo_manju import (
+    create_manju_post_job,
+    generate_copy,
+    list_available_codes,
+)
 
 router = APIRouter(prefix="/api/weibo", tags=["weibo"])
 PAID_ONLY = "该功能仅对付费会员开放"
@@ -321,6 +327,25 @@ async def create_post(
         session.rollback()
         raise HTTPException(status_code=422, detail=str(error)) from error
     return to_job(job, items_for(session, job.id))
+
+
+@router.get("/manju/codes", response_model=WeiboManjuCodesOut)
+def get_manju_codes(
+    request: Request,
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_db),
+):
+    _paid(user)
+    try:
+        result = list_available_codes(session, _pan_client(request), user.id)
+        session.commit()
+    except WeiboServiceError as error:
+        session.commit()
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    return WeiboManjuCodesOut(
+        configured=bool(result["configured"]),
+        codes=[WeiboManjuCodeItemOut(**row) for row in result["codes"]],
+    )
 
 
 @router.post("/manju/generate", response_model=WeiboManjuGenerateOut)

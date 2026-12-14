@@ -641,37 +641,38 @@ def convert_heif_to_jpeg(raw: bytes) -> bytes | None:
         with open(src, "wb") as handle:
             handle.write(raw)
 
-        def _try_read_good_jpeg() -> bytes | None:
+        def _try_read_good_jpeg(*, reject_tile: bool = False) -> bytes | None:
             if not os.path.isfile(dst):
                 return None
             with open(dst, "rb") as handle:
                 out = handle.read()
             if not out.startswith(_JPEG_MAGIC):
                 return None
-            dims = jpeg_dimensions(out)
-            if _is_likely_heic_tile(dims):
-                logger.warning(
-                    "HEIF convert produced tile-sized JPEG %s, trying next method",
-                    dims,
-                )
-                try:
-                    os.remove(dst)
-                except OSError:
-                    pass
-                return None
+            if reject_tile:
+                dims = jpeg_dimensions(out)
+                if _is_likely_heic_tile(dims):
+                    logger.warning(
+                        "HEIF convert produced tile-sized JPEG %s, trying next method",
+                        dims,
+                    )
+                    try:
+                        os.remove(dst)
+                    except OSError:
+                        pass
+                    return None
             return out
 
-        # 1) sips：能正确合成 HEIC grid，得到完整分辨率
+        # 1) pillow-heif（跨平台，Linux Docker 与 macOS 行为一致，完整合成 HEIC grid）
+        if _convert_heif_with_pillow(src, dst):
+            good = _try_read_good_jpeg(reject_tile=False)
+            if good is not None:
+                return good
+        # 2) sips（macOS 系统兜底）
         sips = shutil.which("sips")
         if sips and _run_convert_command(
             [sips, "-s", "format", "jpeg", src, "--out", dst]
         ):
-            good = _try_read_good_jpeg()
-            if good is not None:
-                return good
-        # 2) pillow-heif（跨平台）
-        if _convert_heif_with_pillow(src, dst):
-            good = _try_read_good_jpeg()
+            good = _try_read_good_jpeg(reject_tile=False)
             if good is not None:
                 return good
         # 3) ffmpeg 兜底（可能只导出单分块；若仍是 tile 则放弃）
@@ -689,7 +690,7 @@ def convert_heif_to_jpeg(raw: bytes) -> bytes | None:
                 dst,
             ]
         ):
-            good = _try_read_good_jpeg()
+            good = _try_read_good_jpeg(reject_tile=True)
             if good is not None:
                 return good
         return None
@@ -855,11 +856,22 @@ def create_thread(
     body = format_tieba_rich_text(content or "")
     uploaded_count = 0
     for filename, raw in images or []:
-        if not raw or prepare_image_for_upload(filename, raw) is None:
+        if not raw:
             continue
+        prepared = prepare_image_for_upload(filename, raw)
+        if prepared is None:
+            logger.warning(
+                "tieba skip unsupported image %s (bytes=%d, heif=%s)",
+                filename,
+                len(raw),
+                is_heif_bytes(raw),
+            )
+            continue
+        safe_name, safe_bytes, _ = prepared
         try:
-            uploaded = upload_image(client, cookie, filename, raw, fid=fid)
-        except TiebaPostError:
+            uploaded = upload_image(client, cookie, safe_name, safe_bytes, fid=fid)
+        except TiebaPostError as err:
+            logger.warning("tieba upload image %s failed: %s", filename, err)
             # 单张失败不阻断整帖；继续尝试其余配图
             continue
         embed = _embed_image_bbcode(uploaded)
@@ -908,6 +920,7 @@ def create_thread(
         "fid": fid,
         "forum": kw,
         "url": f"https://tieba.baidu.com/p/{tid}",
+        "images": str(uploaded_count),
     }
 
 

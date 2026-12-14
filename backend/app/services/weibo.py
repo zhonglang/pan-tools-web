@@ -380,6 +380,7 @@ def _execute_tieba_item(
         "forum": posted["forum"],
         "screen_name": account.screen_name,
         "title": title,
+        "images": int(posted.get("images") or 0),
     }
     comment_text = str(payload.get("comment") or "").strip()
     comment_expected = bool(payload.get("comment_expected"))

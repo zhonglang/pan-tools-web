@@ -49,3 +49,13 @@ class WeiboManjuImageSourceOut(BaseModel):
     label: str
     provider: str = ""
     nickname: str = ""
+
+
+class WeiboManjuCodeItemOut(BaseModel):
+    code: str
+    name: str = ""
+
+
+class WeiboManjuCodesOut(BaseModel):
+    configured: bool
+    codes: list[WeiboManjuCodeItemOut]
