@@ -16,9 +16,8 @@ depends_on = None
 
 def upgrade():
     conn = op.get_bind()
-    if not conn.execute(
-        sa.text("SELECT to_regclass('public.weibo_auto_publish_configs') IS NOT NULL")
-    ).scalar():
+    inspector = sa.inspect(conn)
+    if not inspector.has_table("weibo_auto_publish_configs"):
         op.create_table(
             "weibo_auto_publish_configs",
             sa.Column("id", sa.Integer(), primary_key=True),
@@ -27,7 +26,6 @@ def upgrade():
                 sa.Integer(),
                 sa.ForeignKey("users.id"),
                 nullable=False,
-                index=True,
             ),
             sa.Column(
                 "enabled",
@@ -84,9 +82,7 @@ def upgrade():
             sa.UniqueConstraint("user_id", name="uq_weibo_auto_publish_configs_user"),
         )
 
-    if not conn.execute(
-        sa.text("SELECT to_regclass('public.weibo_auto_publish_dispatches') IS NOT NULL")
-    ).scalar():
+    if not inspector.has_table("weibo_auto_publish_dispatches"):
         op.create_table(
             "weibo_auto_publish_dispatches",
             sa.Column("id", sa.Integer(), primary_key=True),
