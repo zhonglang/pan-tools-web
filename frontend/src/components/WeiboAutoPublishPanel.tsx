@@ -1,0 +1,655 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Link } from "react-router-dom";
+import {
+  api,
+  type TiebaAccount,
+  type WeiboAccount,
+  type WeiboAutoPublishConfig,
+  type WeiboAutoPublishDispatch,
+} from "../api";
+
+type Props = {
+  weiboAccounts: WeiboAccount[];
+  tiebaAccounts: TiebaAccount[];
+  onError: (message: string) => void;
+  onNotice: (message: string) => void;
+};
+
+const shanghaiTimeFormatter = new Intl.DateTimeFormat("zh-CN", {
+  timeZone: "Asia/Shanghai",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  hour12: false,
+});
+
+function formatShanghaiTime(value: string | null) {
+  if (!value) return "—";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  return shanghaiTimeFormatter.format(date);
+}
+
+const DISPATCH_STATUS_META: Record<string, { label: string; badgeClass: string }> = {
+  pending: { label: "待发送", badgeClass: "border-amber-200 bg-amber-50 text-amber-700" },
+  running: { label: "派发中", badgeClass: "border-sky-200 bg-sky-50 text-sky-700" },
+  sent: { label: "已派发", badgeClass: "border-emerald-200 bg-emerald-50 text-emerald-700" },
+  failed: { label: "失败", badgeClass: "border-red-200 bg-red-50 text-danger" },
+  cancelled: { label: "已取消", badgeClass: "border-line/80 bg-muted text-ink/55" },
+};
+
+function sameNumberSet(a: number[], b: number[]) {
+  const sa = new Set(a);
+  const sb = new Set(b);
+  if (sa.size !== sb.size) return false;
+  for (const item of sa) {
+    if (!sb.has(item)) return false;
+  }
+  return true;
+}
+
+export default function WeiboAutoPublishPanel({
+  weiboAccounts,
+  tiebaAccounts,
+  onError,
+  onNotice,
+}: Props) {
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [scanning, setScanning] = useState(false);
+  const [cancellingId, setCancellingId] = useState<number | null>(null);
+
+  const [savedConfig, setSavedConfig] = useState<WeiboAutoPublishConfig | null>(null);
+  const [dispatches, setDispatches] = useState<WeiboAutoPublishDispatch[]>([]);
+
+  // Form state synced with savedConfig
+  const [enabled, setEnabled] = useState(false);
+  const [accountMode, setAccountMode] = useState<"all" | "selected">("all");
+  const [selectedWeiboIds, setSelectedWeiboIds] = useState<number[]>([]);
+  const [autoComment, setAutoComment] = useState(true);
+  const [autoTieba, setAutoTieba] = useState(false);
+  const [tiebaAccountId, setTiebaAccountId] = useState<number | null>(null);
+  const [tiebaForum, setTiebaForum] = useState("");
+
+  const [tiebaForums, setTiebaForums] = useState<{ name: string; fid: string }[]>([]);
+  const [tiebaForumsLoading, setTiebaForumsLoading] = useState(false);
+
+  const validWeiboAccounts = useMemo(
+    () => weiboAccounts.filter((row) => row.status === "valid"),
+    [weiboAccounts],
+  );
+  const validTiebaAccounts = useMemo(
+    () => tiebaAccounts.filter((row) => row.status === "valid"),
+    [tiebaAccounts],
+  );
+
+  const applyConfigToForm = useCallback((cfg: WeiboAutoPublishConfig) => {
+    setEnabled(cfg.enabled);
+    setAccountMode(cfg.account_mode);
+    setSelectedWeiboIds(cfg.weibo_account_ids);
+    setAutoComment(cfg.auto_comment);
+    setAutoTieba(cfg.auto_tieba);
+    setTiebaAccountId(cfg.tieba_account_id);
+    setTiebaForum(cfg.tieba_forum || "");
+  }, []);
+
+  const loadState = useCallback(
+    async (syncForm: boolean) => {
+      const state = await api.weiboAutoPublishState();
+      setSavedConfig(state.config);
+      setDispatches(state.dispatches);
+      if (syncForm) {
+        applyConfigToForm(state.config);
+      }
+    },
+    [applyConfigToForm],
+  );
+
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    loadState(true)
+      .catch((caught: unknown) => {
+        if (!cancelled) {
+          onErrorRef.current(caught instanceof Error ? caught.message : "加载定时自动发布配置失败");
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [loadState]);
+
+  // Keep a valid default Tieba account selected when autoTieba is enabled
+  useEffect(() => {
+    if (!autoTieba) return;
+    if (
+      tiebaAccountId != null &&
+      validTiebaAccounts.some((account) => account.id === tiebaAccountId)
+    ) {
+      return;
+    }
+    const fallbackId = validTiebaAccounts[0]?.id ?? null;
+    if (fallbackId !== tiebaAccountId) {
+      setTiebaAccountId(fallbackId);
+    }
+  }, [autoTieba, tiebaAccountId, validTiebaAccounts]);
+
+  // Load Tieba forums when autoTieba + tiebaAccountId are active
+  useEffect(() => {
+    if (!autoTieba || tiebaAccountId == null) {
+      setTiebaForums([]);
+      setTiebaForumsLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setTiebaForumsLoading(true);
+    setTiebaForums([]);
+    api
+      .tiebaAccountForums(tiebaAccountId)
+      .then((result) => {
+        if (cancelled) return;
+        const forums = result.forums || [];
+        setTiebaForums(forums);
+        setTiebaForum((current) => {
+          if (current && forums.some((forum) => forum.name === current)) {
+            return current;
+          }
+          return forums[0]?.name || "";
+        });
+      })
+      .catch((caught: unknown) => {
+        if (cancelled) return;
+        setTiebaForums([]);
+        onErrorRef.current(caught instanceof Error ? caught.message : "读取关注贴吧失败");
+      })
+      .finally(() => {
+        if (!cancelled) setTiebaForumsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [autoTieba, tiebaAccountId]);
+
+  const selectedValidWeiboIds = useMemo(() => {
+    const validSet = new Set(validWeiboAccounts.map((row) => row.id));
+    return selectedWeiboIds.filter((id) => validSet.has(id));
+  }, [selectedWeiboIds, validWeiboAccounts]);
+
+  const hasUnsavedChanges = useMemo(() => {
+    if (!savedConfig) return false;
+    if (enabled !== savedConfig.enabled) return true;
+    if (accountMode !== savedConfig.account_mode) return true;
+    if (
+      accountMode === "selected" &&
+      !sameNumberSet(selectedValidWeiboIds, savedConfig.weibo_account_ids)
+    ) {
+      return true;
+    }
+    if (autoComment !== savedConfig.auto_comment) return true;
+    if (autoTieba !== savedConfig.auto_tieba) return true;
+    if (autoTieba) {
+      if ((tiebaAccountId ?? null) !== (savedConfig.tieba_account_id ?? null)) return true;
+      if (tiebaForum.trim() !== (savedConfig.tieba_forum || "").trim()) return true;
+    }
+    return false;
+  }, [
+    savedConfig,
+    enabled,
+    accountMode,
+    selectedValidWeiboIds,
+    autoComment,
+    autoTieba,
+    tiebaAccountId,
+    tiebaForum,
+  ]);
+
+  function toggleWeiboAccount(id: number) {
+    setSelectedWeiboIds((current) =>
+      current.includes(id) ? current.filter((item) => item !== id) : [...current, id],
+    );
+  }
+
+  function toggleAllWeiboAccounts() {
+    if (selectedValidWeiboIds.length === validWeiboAccounts.length) {
+      setSelectedWeiboIds([]);
+    } else {
+      setSelectedWeiboIds(validWeiboAccounts.map((row) => row.id));
+    }
+  }
+
+  async function handleSave() {
+    onError("");
+    onNotice("");
+    if (enabled && accountMode === "selected" && selectedValidWeiboIds.length === 0 && !autoTieba) {
+      onError("请至少选择一个有效微博账号，或开启贴吧发布");
+      return;
+    }
+    if (autoTieba && tiebaAccountId == null) {
+      onError("已开启同时发布到贴吧，请先绑定有效的贴吧账号");
+      return;
+    }
+
+    setSaving(true);
+    try {
+      const state = await api.saveWeiboAutoPublish({
+        enabled,
+        account_mode: accountMode,
+        weibo_account_ids: selectedValidWeiboIds,
+        auto_comment: autoComment,
+        auto_tieba: autoTieba,
+        tieba_account_id: autoTieba ? tiebaAccountId : null,
+        tieba_forum: autoTieba ? tiebaForum.trim() : "",
+      });
+      setSavedConfig(state.config);
+      setDispatches(state.dispatches);
+      applyConfigToForm(state.config);
+      onNotice(state.config.enabled ? "定时自动发布配置已保存并启用" : "定时自动发布配置已保存（已关闭）");
+    } catch (caught) {
+      onError(caught instanceof Error ? caught.message : "保存定时自动发布配置失败");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleScan() {
+    if (!savedConfig?.enabled) {
+      onError("请先开启总开关并保存配置后再执行扫描");
+      return;
+    }
+    onError("");
+    onNotice("");
+    setScanning(true);
+    try {
+      const res = await api.scanWeiboAutoPublish();
+      setSavedConfig(res.config);
+      setDispatches(res.dispatches);
+      onNotice(
+        `扫描完成：今日更新 ${res.scanned_today} 部，本次入队 ${res.enqueued} 部（跳过无配图 ${res.skipped_no_images} 部 / 已发送 ${res.skipped_dedup} 部）`,
+      );
+      if (res.error) {
+        onError(res.error);
+      }
+    } catch (caught) {
+      onError(caught instanceof Error ? caught.message : "扫描今日更新失败");
+    } finally {
+      setScanning(false);
+    }
+  }
+
+  async function handleRefresh() {
+    onError("");
+    setRefreshing(true);
+    try {
+      await loadState(false);
+    } catch (caught) {
+      onError(caught instanceof Error ? caught.message : "刷新调度队列失败");
+    } finally {
+      setRefreshing(false);
+    }
+  }
+
+  async function handleCancelDispatch(row: WeiboAutoPublishDispatch) {
+    onError("");
+    setCancellingId(row.id);
+    try {
+      const updated = await api.cancelWeiboAutoPublishDispatch(row.id);
+      setDispatches((current) => current.map((item) => (item.id === updated.id ? updated : item)));
+      onNotice(`已取消「${row.title_snapshot}」的待发送任务`);
+    } catch (caught) {
+      onError(caught instanceof Error ? caught.message : "取消待发送任务失败");
+    } finally {
+      setCancellingId(null);
+    }
+  }
+
+  const scanDisabled =
+    loading || saving || scanning || !savedConfig?.enabled || hasUnsavedChanges;
+
+  return (
+    <div className="space-y-4" role="tabpanel">
+      {/* 配置卡片 */}
+      <section className="rounded-2xl border border-line bg-white p-5">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-semibold text-ink">定时自动发布配置</h2>
+            <p className="mt-1 text-xs leading-5 text-ink/60">
+              每小时检查资源库今日更新；有多个资源时首个立即发送、其余间隔 10 分钟发送；无对应编号配图目录自动跳过，待配齐后下小时再发；同日同集数不重复发。
+            </p>
+            <p className="mt-1 text-xs text-ink/55">
+              配图目录与文案提示词请在
+              <Link
+                to="/settings?tab=manju"
+                className="mx-1 font-medium text-primary-dark hover:underline"
+              >
+                系统配置 · 漫剧发布配置
+              </Link>
+              中管理。
+            </p>
+          </div>
+          {savedConfig?.last_scanned_at ? (
+            <span className="shrink-0 rounded-full bg-muted px-3 py-1 text-xs text-ink/70">
+              上次扫描：{formatShanghaiTime(savedConfig.last_scanned_at)}
+            </span>
+          ) : null}
+        </div>
+
+        {loading ? (
+          <p className="mt-4 text-sm text-ink/50">正在加载配置…</p>
+        ) : (
+          <div className="mt-4 space-y-5">
+            {/* 总开关 */}
+            <div
+              className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border p-4 transition ${
+                enabled ? "border-primary bg-[#f0fdfa]/50" : "border-line/80 bg-[#fafbfc]"
+              }`}
+            >
+              <div>
+                <p className="text-sm font-semibold text-ink">自动发布总开关</p>
+                <p className="mt-0.5 text-xs text-ink/55">
+                  {enabled ? "已开启：将按小时自动扫描并按间隔队列发布" : "已关闭：不会自动扫描或派发任务"}
+                </p>
+              </div>
+              <label className="inline-flex cursor-pointer items-center gap-2 text-sm font-medium text-ink">
+                <input
+                  type="checkbox"
+                  className="h-4 w-4 rounded border-line accent-primary"
+                  checked={enabled}
+                  onChange={(event) => setEnabled(event.target.checked)}
+                />
+                <span>{enabled ? "已开启" : "开启自动发布"}</span>
+              </label>
+            </div>
+
+            {/* 微博发布账号模式 */}
+            <div className="space-y-3 rounded-xl border border-line/80 bg-[#fafbfc] p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-sm font-semibold text-ink">微博发布账号模式</span>
+                {accountMode === "selected" && validWeiboAccounts.length > 0 ? (
+                  <button
+                    type="button"
+                    onClick={toggleAllWeiboAccounts}
+                    className="text-xs font-medium text-primary hover:underline"
+                  >
+                    {selectedValidWeiboIds.length === validWeiboAccounts.length ? "清空" : "全选"}
+                  </button>
+                ) : null}
+              </div>
+
+              <div className="grid gap-2.5 sm:grid-cols-2">
+                <label
+                  className={`flex cursor-pointer items-start gap-2.5 rounded-xl border p-3 text-sm transition ${
+                    accountMode === "all"
+                      ? "border-primary bg-white"
+                      : "border-line/70 bg-white/60 hover:border-primary/50"
+                  }`}
+                >
+                  <input
+                    type="radio"
+                    name="weibo-auto-account-mode"
+                    className="mt-0.5 h-4 w-4 accent-primary"
+                    checked={accountMode === "all"}
+                    onChange={() => setAccountMode("all")}
+                  />
+                  <span>
+                    <span className="block font-medium text-ink">全部有效微博账号（含后续新绑定账号）</span>
+                    <span className="mt-0.5 block text-xs text-ink/50">
+                      当前有效微博账号：{validWeiboAccounts.length} 个
+                    </span>
+                  </span>
+                </label>
+
+                <label
+                  className={`flex cursor-pointer items-start gap-2.5 rounded-xl border p-3 text-sm transition ${
+                    accountMode === "selected"
+                      ? "border-primary bg-white"
+                      : "border-line/70 bg-white/60 hover:border-primary/50"
+                  }`}
+                >
+                  <input
+                    type="radio"
+                    name="weibo-auto-account-mode"
+                    className="mt-0.5 h-4 w-4 accent-primary"
+                    checked={accountMode === "selected"}
+                    onChange={() => setAccountMode("selected")}
+                  />
+                  <span>
+                    <span className="block font-medium text-ink">指定微博账号</span>
+                    <span className="mt-0.5 block text-xs text-ink/50">
+                      仅发送到下方选中的微博账号
+                    </span>
+                  </span>
+                </label>
+              </div>
+
+              {accountMode === "selected" ? (
+                <div className="pt-1">
+                  <div className="flex flex-wrap gap-1.5">
+                    {validWeiboAccounts.map((account) => {
+                      const active = selectedValidWeiboIds.includes(account.id);
+                      return (
+                        <button
+                          key={`auto-wb-${account.id}`}
+                          type="button"
+                          onClick={() => toggleWeiboAccount(account.id)}
+                          className={`rounded-full px-3 py-1 text-xs font-medium transition ${
+                            active
+                              ? "bg-primary text-white"
+                              : "border border-line bg-white text-ink/70 hover:border-primary/60"
+                          }`}
+                        >
+                          {account.screen_name}
+                        </button>
+                      );
+                    })}
+                    {validWeiboAccounts.length === 0 ? (
+                      <p className="text-xs text-ink/45">暂无可用微博账号，请先在左侧绑定</p>
+                    ) : null}
+                  </div>
+                </div>
+              ) : null}
+            </div>
+
+            {/* 发布选项 */}
+            <div className="space-y-3 rounded-xl border border-line/80 bg-[#fafbfc] p-4">
+              <p className="text-sm font-semibold text-ink">发布选项</p>
+
+              <label className="flex cursor-pointer items-center gap-2 text-sm text-ink">
+                <input
+                  type="checkbox"
+                  className="h-4 w-4 rounded border-line accent-primary"
+                  checked={autoComment}
+                  onChange={(event) => setAutoComment(event.target.checked)}
+                />
+                <span>自动评论资源库网盘链接（渡 / 跨 / 汛）</span>
+              </label>
+
+              <div className="space-y-2.5 border-t border-line/60 pt-3">
+                <label className="flex cursor-pointer items-center gap-2 text-sm text-ink">
+                  <input
+                    type="checkbox"
+                    className="h-4 w-4 rounded border-line accent-primary"
+                    checked={autoTieba}
+                    onChange={(event) => setAutoTieba(event.target.checked)}
+                  />
+                  <span>同时发布到贴吧</span>
+                </label>
+
+                {autoTieba ? (
+                  <div className="space-y-2.5 rounded-xl border border-line bg-white p-3.5">
+                    <div className="flex flex-wrap gap-1.5">
+                      {validTiebaAccounts.map((account) => {
+                        const active = tiebaAccountId === account.id;
+                        return (
+                          <button
+                            key={`auto-tb-${account.id}`}
+                            type="button"
+                            onClick={() => setTiebaAccountId(account.id)}
+                            className={`rounded-full px-3 py-1 text-xs font-medium transition ${
+                              active
+                                ? "bg-primary text-white"
+                                : "border border-line bg-white text-ink/70 hover:border-primary/60"
+                            }`}
+                          >
+                            {account.screen_name || account.tieba_uid}
+                          </button>
+                        );
+                      })}
+                      {validTiebaAccounts.length === 0 ? (
+                        <p className="text-xs text-ink/45">暂无可用贴吧账号，请先在左侧绑定</p>
+                      ) : null}
+                    </div>
+
+                    {validTiebaAccounts.length > 0 ? (
+                      <select
+                        aria-label="定时发布目标贴吧"
+                        className="h-9 w-full rounded-lg border border-line bg-white px-2.5 text-xs text-ink outline-none focus:border-primary"
+                        value={tiebaForum}
+                        disabled={tiebaForumsLoading || tiebaForums.length === 0}
+                        onChange={(event) => setTiebaForum(event.target.value)}
+                      >
+                        {tiebaForumsLoading ? (
+                          <option value="">正在加载关注贴吧…</option>
+                        ) : tiebaForums.length === 0 ? (
+                          <option value="">该账号暂无关注贴吧</option>
+                        ) : (
+                          tiebaForums.map((forum) => (
+                            <option key={`${forum.fid}-${forum.name}`} value={forum.name}>
+                              {forum.name}
+                            </option>
+                          ))
+                        )}
+                      </select>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
+            </div>
+
+            {/* 操作按钮 */}
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line/60 pt-4">
+              <div className="text-xs text-ink/55">
+                {!savedConfig?.enabled
+                  ? "请先开启自动发布开关并点击「保存配置」后再扫描"
+                  : hasUnsavedChanges
+                    ? "当前配置有未保存修改，请先保存后再扫描"
+                    : "配置已生效，可手动触发一次今日更新扫描"}
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  className="btn btn-secondary !h-10"
+                  disabled={scanDisabled}
+                  onClick={() => void handleScan()}
+                >
+                  {scanning ? "扫描中…" : "立即扫描一次"}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary !h-10"
+                  disabled={saving}
+                  onClick={() => void handleSave()}
+                >
+                  {saving ? "保存中…" : "保存配置"}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* 调度队列与历史 */}
+      <section className="rounded-2xl border border-line bg-white p-5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <h2 className="text-sm font-semibold text-ink">调度队列与发送记录</h2>
+            <span className="rounded-full bg-muted px-2.5 py-0.5 text-xs font-medium text-ink/70">
+              共 {dispatches.length} 条
+            </span>
+          </div>
+          <button
+            type="button"
+            className="btn btn-secondary !h-8 !rounded-lg !px-3 !text-xs !font-medium"
+            disabled={loading || refreshing}
+            onClick={() => void handleRefresh()}
+          >
+            {refreshing ? "刷新中…" : "刷新"}
+          </button>
+        </div>
+
+        {loading ? (
+          <p className="mt-4 text-sm text-ink/50">正在加载调度记录…</p>
+        ) : dispatches.length === 0 ? (
+          <p className="mt-4 rounded-xl border border-dashed border-line px-4 py-8 text-center text-sm text-ink/45">
+            暂无定时调度记录，开启自动发布并扫描后将在此展示待发队列与历史状态
+          </p>
+        ) : (
+          <div className="mt-4 divide-y divide-line/60 rounded-xl border border-line/80">
+            {dispatches.map((row) => {
+              const meta = DISPATCH_STATUS_META[row.status] ?? {
+                label: row.status,
+                badgeClass: "border-line bg-muted text-ink/70",
+              };
+              return (
+                <article
+                  key={row.id}
+                  className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
+                >
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="rounded-md bg-muted px-2 py-0.5 text-xs font-semibold text-ink">
+                        {row.prefix}
+                      </span>
+                      <span className="truncate text-sm font-medium text-ink">
+                        {row.title_snapshot}
+                      </span>
+                      <span
+                        className={`rounded-full border px-2 py-0.5 text-xs font-medium ${meta.badgeClass}`}
+                      >
+                        {meta.label}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-ink/55">
+                      <span>计划时间：{formatShanghaiTime(row.scheduled_at)}</span>
+                      {row.error ? (
+                        <span className="text-danger">{row.error}</span>
+                      ) : null}
+                    </div>
+                  </div>
+
+                  <div className="flex shrink-0 items-center gap-2">
+                    {row.status === "pending" ? (
+                      <button
+                        type="button"
+                        className="btn btn-secondary !h-8 !rounded-lg !px-3 !text-xs !font-medium"
+                        disabled={cancellingId === row.id}
+                        onClick={() => void handleCancelDispatch(row)}
+                      >
+                        {cancellingId === row.id ? "取消中…" : "取消"}
+                      </button>
+                    ) : null}
+                    {row.job_id != null ? (
+                      <Link
+                        to={`/jobs/${row.job_id}`}
+                        className="inline-flex h-8 items-center rounded-lg border border-line bg-white px-3 text-xs font-medium text-primary-dark transition hover:border-primary"
+                      >
+                        查看任务
+                      </Link>
+                    ) : null}
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}

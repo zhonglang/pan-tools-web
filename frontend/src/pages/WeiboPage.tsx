@@ -4,6 +4,7 @@ import { api, type TiebaAccount, type User, type WeiboAccount } from "../api";
 import ClearableSelect from "../components/ClearableSelect";
 import PageHeader from "../components/PageHeader";
 import UpgradeContact from "../components/UpgradeContact";
+import WeiboAutoPublishPanel from "../components/WeiboAutoPublishPanel";
 
 function statusLabel(status: string) {
   if (status === "valid") return "有效";
@@ -18,7 +19,7 @@ function loginHint(status: string, nickname: string | null) {
   return "请用微博 App 扫一扫";
 }
 
-type PublishMode = "auto" | "manual";
+type PublishMode = "auto" | "manual" | "schedule";
 type AccountTab = "weibo" | "tieba";
 
 function AccountAvatar({ src, fallback }: { src: string | null; fallback: string }) {
@@ -881,7 +882,7 @@ export default function WeiboPage({ user }: { user: User }) {
         {/* 右侧：统一发布工作台 */}
         <div className="min-w-0 space-y-4">
           {/* 发布模式切换 */}
-          <div className="grid grid-cols-2 gap-2 rounded-2xl border border-line bg-white p-1.5" role="tablist" aria-label="发布模式">
+          <div className="grid grid-cols-1 gap-2 rounded-2xl border border-line bg-white p-1.5 sm:grid-cols-3" role="tablist" aria-label="发布模式">
             <button
               type="button"
               role="tab"
@@ -914,6 +915,22 @@ export default function WeiboPage({ user }: { user: User }) {
                 自定义文案与本地图片 · 支持单平台或双平台同步
               </div>
             </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={publishMode === "schedule"}
+              onClick={() => switchMode("schedule")}
+              className={`rounded-xl px-4 py-2.5 text-left transition ${
+                publishMode === "schedule"
+                  ? "bg-ink text-white shadow-xs"
+                  : "text-ink/70 hover:bg-muted/70 hover:text-ink"
+              }`}
+            >
+              <div className="text-sm font-semibold">定时自动发布</div>
+              <div className={`mt-0.5 text-xs ${publishMode === "schedule" ? "text-white/75" : "text-ink/45"}`}>
+                每小时扫描今日更新 · 多资源间隔 10 分钟
+              </div>
+            </button>
           </div>
 
           {error ? <p className="alert">{error}</p> : null}
@@ -921,6 +938,15 @@ export default function WeiboPage({ user }: { user: User }) {
             <p className="rounded-xl border border-line bg-white px-4 py-3 text-sm text-ink/75">{notice}</p>
           ) : null}
 
+          {publishMode === "schedule" ? (
+            <WeiboAutoPublishPanel
+              weiboAccounts={accounts}
+              tiebaAccounts={tiebaAccounts}
+              onError={setError}
+              onNotice={setNotice}
+            />
+          ) : (
+            <>
           {/* 步骤 1：发布平台与账号选择 */}
           <section className="rounded-2xl border border-line bg-white p-5">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1354,6 +1380,8 @@ export default function WeiboPage({ user }: { user: User }) {
                 </button>
               </div>
             </section>
+          )}
+            </>
           )}
         </div>
       </div>

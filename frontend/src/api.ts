@@ -28,6 +28,50 @@ export type WeiboAccount = {
   updated_at: string;
 };
 
+export type WeiboAutoPublishConfig = {
+  enabled: boolean;
+  account_mode: "all" | "selected";
+  weibo_account_ids: number[];
+  auto_comment: boolean;
+  auto_tieba: boolean;
+  tieba_account_id: number | null;
+  tieba_forum: string;
+  scan_interval_minutes: number;
+  post_interval_minutes: number;
+  last_scanned_at: string | null;
+};
+
+export type WeiboAutoPublishDispatch = {
+  id: number;
+  library_item_id: number | null;
+  prefix: string;
+  publish_date: string;
+  dedup_key: string;
+  title_snapshot: string;
+  status: "pending" | "running" | "sent" | "failed" | "cancelled" | string;
+  scheduled_at: string;
+  job_id: number | null;
+  error: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+export type WeiboAutoPublishState = {
+  config: WeiboAutoPublishConfig;
+  dispatches: WeiboAutoPublishDispatch[];
+};
+
+export type WeiboAutoPublishScanResult = {
+  scanned_today: number;
+  enqueued: number;
+  skipped_dedup: number;
+  skipped_no_images: number;
+  skipped_invalid: number;
+  error: string | null;
+  config: WeiboAutoPublishConfig;
+  dispatches: WeiboAutoPublishDispatch[];
+};
+
 export type DirEntry = {
   name: string;
   path: string;
@@ -462,6 +506,29 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  weiboAutoPublishState: () => request<WeiboAutoPublishState>("/api/weibo/manju/auto-publish"),
+  saveWeiboAutoPublish: (payload: {
+    enabled: boolean;
+    account_mode: "all" | "selected";
+    weibo_account_ids: number[];
+    auto_comment: boolean;
+    auto_tieba: boolean;
+    tieba_account_id: number | null;
+    tieba_forum: string;
+  }) =>
+    request<WeiboAutoPublishState>("/api/weibo/manju/auto-publish", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  scanWeiboAutoPublish: () =>
+    request<WeiboAutoPublishScanResult>("/api/weibo/manju/auto-publish/scan", {
+      method: "POST",
+    }),
+  cancelWeiboAutoPublishDispatch: (dispatchId: number) =>
+    request<WeiboAutoPublishDispatch>(
+      `/api/weibo/manju/auto-publish/dispatches/${dispatchId}/cancel`,
+      { method: "POST" },
+    ),
   tiebaPostAccounts: () => request<TiebaAccount[]>("/api/tieba/accounts"),
   tiebaAccountForums: (accountId: number) =>
     request<{ forums: { name: string; fid: string }[] }>(
