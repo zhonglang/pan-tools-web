@@ -78,9 +78,11 @@ def is_library_item_updated_on(item: LibraryItem, day_key: str) -> bool:
     if item.created_at is not None and shanghai_day_key(item.created_at) == day_key:
         return True
     if (
-        item.updated_at is not None
-        and shanghai_day_key(item.updated_at) == day_key
+        item.previous_episode is not None
+        and item.latest_episode is not None
         and item.previous_episode != item.latest_episode
+        and item.updated_at is not None
+        and shanghai_day_key(item.updated_at) == day_key
     ):
         return True
     return False

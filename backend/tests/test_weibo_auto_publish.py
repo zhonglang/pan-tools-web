@@ -198,8 +198,18 @@ def test_today_filter_and_title_formatting(client):
             created_at=now_utc,
             updated_at=now_utc,
         )
+        item_008 = LibraryItem(
+            user_id=user_id,
+            prefix="008",
+            name="昨日剧仅改链接",
+            finished=False,
+            latest_episode=10,
+            previous_episode=None,
+            created_at=yesterday_utc,
+            updated_at=now_utc,
+        )
         session.add_all(
-            [item_010, item_002, item_003, item_004, item_005, item_006]
+            [item_010, item_002, item_003, item_004, item_005, item_006, item_008]
         )
         session.commit()
 
