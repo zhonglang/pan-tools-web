@@ -18,7 +18,7 @@ from app.models import (
     WeiboAutoPublishDispatch,
 )
 from app.pans.baidu import DirEntry
-from app.pans.errors import LoginRejected, PathNotFound
+from app.pans.errors import LoginRejected, PathNotFound, RateLimited
 from app.services.library import clean_title_markers
 from app.services.membership import can_use_paid_features
 from app.services.tieba_accounts import (
@@ -134,6 +134,8 @@ def _normalize_account_ids(values: list[int] | tuple[int, ...]) -> list[int]:
     ids: list[int] = []
     seen: set[int] = set()
     for raw in values:
+        if isinstance(raw, bool):
+            continue
         try:
             value = int(raw)
         except (TypeError, ValueError):
@@ -338,68 +340,33 @@ def _match_folder_entry(
     return None
 
 
-def scan_user_auto_publish(
+def _validate_scan_context(
     session: Session,
     client,
     user_id: int,
-    now: datetime,
-    *,
-    force: bool = False,
-) -> ScanSummary:
-    """Scan today's library updates for user and enqueue staggered dispatches."""
-    moment = _aware(now)
-    summary = ScanSummary()
-
-    cfg = session.scalars(
-        select(WeiboAutoPublishConfig).where(
-            WeiboAutoPublishConfig.user_id == user_id
-        )
-    ).first()
-    if cfg is None:
-        if not force:
-            return summary
-        cfg = get_or_create_config(session, user_id, moment)
-
-    if not force:
-        if not cfg.enabled:
-            return summary
-        if cfg.last_scanned_at is not None:
-            interval = timedelta(
-                minutes=max(
-                    1,
-                    int(
-                        cfg.scan_interval_minutes
-                        or DEFAULT_SCAN_INTERVAL_MINUTES
-                    ),
-                )
-            )
-            if moment - _aware(cfg.last_scanned_at) < interval:
-                return summary
-
-    user = session.get(User, user_id)
-    if user is None or not can_use_paid_features(user, moment):
-        summary.error = "会员已过期或无权限"
-        return summary
-
+    cfg: WeiboAutoPublishConfig,
+    moment: datetime,
+    summary: ScanSummary,
+) -> tuple[object, object, str, list[DirEntry]] | None:
     cfg.last_scanned_at = moment
     cfg.updated_at = moment
     session.flush()
 
     if not _has_valid_target(session, user_id, cfg):
         summary.error = "没有可用的微博或贴吧发布账号"
-        return summary
+        return None
 
     source = get_image_source(session, user_id)
     if source is None:
         summary.error = "未配置漫剧配图网盘目录"
-        return summary
+        return None
     pan_account = get_for_user(session, user_id, source.account_id)
     if pan_account is None:
         summary.error = "配图网盘账号不存在"
-        return summary
+        return None
     if pan_account.status != "valid":
         summary.error = "配图网盘登录已失效，请重新登录"
-        return summary
+        return None
 
     try:
         pan_adapter, pan_cookie = _open_pan_adapter(session, client, pan_account)
@@ -408,23 +375,26 @@ def scan_user_auto_publish(
         pan_account.status = "expired"
         pan_account.updated_at = moment
         summary.error = "配图网盘登录已失效，请重新登录"
-        return summary
+        return None
     except PathNotFound:
         summary.error = "配图根目录不存在"
-        return summary
+        return None
+    except RateLimited:
+        summary.error = "网盘请求过于频繁，请稍后再试"
+        return None
     except WeiboServiceError as error:
         summary.error = str(error)
-        return summary
+        return None
     except Exception as error:
         summary.error = f"读取配图目录失败：{error}"
-        return summary
+        return None
 
-    day_key = shanghai_day_key(moment)
-    items = find_today_updated_library_items(session, user_id, moment)
-    summary.scanned_today = len(items)
-    if not items:
-        return summary
+    return pan_account, pan_adapter, pan_cookie, root_children
 
+
+def _index_root_folders(
+    root_children: list[DirEntry],
+) -> tuple[dict[str, DirEntry], dict[int, DirEntry]]:
     folder_by_exact: dict[str, DirEntry] = {}
     folder_by_num: dict[int, DirEntry] = {}
     for entry in root_children:
@@ -436,7 +406,22 @@ def scan_user_auto_publish(
         folder_by_exact.setdefault(name, entry)
         if name.isdigit():
             folder_by_num.setdefault(int(name), entry)
+    return folder_by_exact, folder_by_num
 
+
+def _collect_dispatch_candidates(
+    session: Session,
+    user_id: int,
+    pan_account,
+    pan_adapter,
+    pan_cookie: str,
+    items: list[LibraryItem],
+    day_key: str,
+    folder_by_exact: dict[str, DirEntry],
+    folder_by_num: dict[int, DirEntry],
+    moment: datetime,
+    summary: ScanSummary,
+) -> tuple[list[tuple[LibraryItem, str, str, str]], bool]:
     existing_pairs = set(
         session.execute(
             select(
@@ -450,7 +435,7 @@ def scan_user_auto_publish(
         ).all()
     )
 
-    to_enqueue: list[tuple[LibraryItem, str, str]] = []
+    to_enqueue: list[tuple[LibraryItem, str, str, str]] = []
     for item in items:
         prefix = (item.prefix or "").strip()
         cleaned_name = clean_title_markers(item.name or "")
@@ -477,10 +462,13 @@ def scan_user_auto_publish(
             pan_account.status = "expired"
             pan_account.updated_at = moment
             summary.error = "配图网盘登录已失效，请重新登录"
-            return summary
+            return to_enqueue, True
+        except RateLimited:
+            summary.error = "网盘请求过于频繁，请稍后再试"
+            break
         except Exception as error:
             summary.error = f"读取配图目录失败：{error}"
-            return summary
+            break
 
         if not any((not f.is_dir) and _is_image_name(f.name) for f in files):
             summary.skipped_no_images += 1
@@ -488,11 +476,19 @@ def scan_user_auto_publish(
 
         title = build_auto_publish_title(item)
         existing_pairs.add((item.id, dedup_key))
-        to_enqueue.append((item, dedup_key, title))
+        to_enqueue.append((item, prefix, dedup_key, title))
 
-    if not to_enqueue:
-        return summary
+    return to_enqueue, False
 
+
+def _enqueue_staggered_dispatches(
+    session: Session,
+    user_id: int,
+    cfg: WeiboAutoPublishConfig,
+    day_key: str,
+    moment: datetime,
+    to_enqueue: list[tuple[LibraryItem, str, str, str]],
+) -> int:
     post_gap = timedelta(
         minutes=max(
             1,
@@ -508,17 +504,18 @@ def scan_user_auto_publish(
         .order_by(WeiboAutoPublishDispatch.scheduled_at.desc())
         .limit(1)
     )
-    if tail_scheduled is not None:
-        first_slot = max(moment, _aware(tail_scheduled) + post_gap)
-    else:
-        first_slot = moment
+    first_slot = (
+        max(moment, _aware(tail_scheduled) + post_gap)
+        if tail_scheduled is not None
+        else moment
+    )
 
-    for index, (item, dedup_key, title) in enumerate(to_enqueue):
+    for index, (item, prefix, dedup_key, title) in enumerate(to_enqueue):
         session.add(
             WeiboAutoPublishDispatch(
                 user_id=user_id,
                 library_item_id=item.id,
-                prefix=item.prefix,
+                prefix=prefix,
                 publish_date=day_key,
                 dedup_key=dedup_key,
                 title_snapshot=title,
@@ -529,7 +526,83 @@ def scan_user_auto_publish(
             )
         )
     session.flush()
-    summary.enqueued = len(to_enqueue)
+    return len(to_enqueue)
+
+
+def scan_user_auto_publish(
+    session: Session,
+    client,
+    user_id: int,
+    now: datetime,
+    *,
+    force: bool = False,
+) -> ScanSummary:
+    """Scan today's library updates for user and enqueue staggered dispatches."""
+    moment = _aware(now)
+    summary = ScanSummary()
+
+    cfg = session.scalars(
+        select(WeiboAutoPublishConfig).where(
+            WeiboAutoPublishConfig.user_id == user_id
+        )
+    ).first()
+    if not force:
+        if cfg is None or not cfg.enabled:
+            return summary
+        if cfg.last_scanned_at is not None:
+            interval = timedelta(
+                minutes=max(
+                    1,
+                    int(
+                        cfg.scan_interval_minutes
+                        or DEFAULT_SCAN_INTERVAL_MINUTES
+                    ),
+                )
+            )
+            if moment - _aware(cfg.last_scanned_at) < interval:
+                return summary
+
+    user = session.get(User, user_id)
+    if user is None or not can_use_paid_features(user, moment):
+        summary.error = "会员已过期或无权限"
+        return summary
+
+    if cfg is None:
+        cfg = get_or_create_config(session, user_id, moment)
+
+    context = _validate_scan_context(
+        session, client, user_id, cfg, moment, summary
+    )
+    if context is None:
+        return summary
+    pan_account, pan_adapter, pan_cookie, root_children = context
+
+    day_key = shanghai_day_key(moment)
+    items = find_today_updated_library_items(session, user_id, moment)
+    summary.scanned_today = len(items)
+    if not items:
+        return summary
+
+    folder_by_exact, folder_by_num = _index_root_folders(root_children)
+    to_enqueue, aborted_auth = _collect_dispatch_candidates(
+        session,
+        user_id,
+        pan_account,
+        pan_adapter,
+        pan_cookie,
+        items,
+        day_key,
+        folder_by_exact,
+        folder_by_num,
+        moment,
+        summary,
+    )
+    if aborted_auth or not to_enqueue:
+        return summary
+
+    summary.enqueued = _enqueue_staggered_dispatches(
+        session, user_id, cfg, day_key, moment, to_enqueue
+    )
     return summary
 
 
@@ -547,7 +620,8 @@ def enqueue_auto_publish_scans(
     total_enqueued = 0
     for uid in user_ids:
         try:
-            summary = scan_user_auto_publish(session, client, uid, now)
+            with session.begin_nested():
+                summary = scan_user_auto_publish(session, client, uid, now)
             total_enqueued += summary.enqueued
             if summary.error:
                 logger.warning(

@@ -842,3 +842,222 @@ def test_enqueue_auto_publish_scans_multi_user_and_isolation(client, monkeypatch
         assert total == 1
         assert scanned_users == [u_enabled, u_failing]
         assert u_disabled not in scanned_users
+
+
+def test_parse_account_ids_ignores_booleans():
+    from app.services.weibo_auto_publish import parse_account_ids
+
+    assert parse_account_ids('[true, false, 2, "3", "bad", 0, -1, 2]') == [2, 3]
+
+
+def test_scan_rate_limited_login_rejected_and_mid_loop_preservation(client, monkeypatch):
+    from app.pans.errors import LoginRejected, RateLimited
+    from app.services.weibo_auto_publish import scan_user_auto_publish, update_config
+
+    shanghai = ZoneInfo("Asia/Shanghai")
+    nine_am = datetime(2026, 12, 30, 9, 0, tzinfo=shanghai)
+    nine_am_utc = nine_am.astimezone(timezone.utc)
+
+    # 1. force=True on free user and non-existent user creates no config row
+    free_uid = register(client, email="auto-force-free@example.com", plan="free")
+    with client.app.state.session_factory() as session:
+        s_free = scan_user_auto_publish(session, None, free_uid, nine_am, force=True)
+        s_missing = scan_user_auto_publish(session, None, 999999, nine_am, force=True)
+        assert s_free.error is not None
+        assert s_missing.error is not None
+        assert (
+            session.scalars(
+                select(WeiboAutoPublishConfig).where(
+                    WeiboAutoPublishConfig.user_id.in_([free_uid, 999999])
+                )
+            ).all()
+            == []
+        )
+
+    # 2. Root RateLimited, mid-loop RateLimited preserving earlier items, and LoginRejected
+    uid = register(client, email="auto-pan-errs@example.com", plan="paid")
+    with client.app.state.session_factory() as session:
+        add_weibo_account(session, uid, "wb-err", "微博错误")
+        pan_id = add_pan_account(session, uid, "baidu")
+        seed_image_source(session, uid, pan_id, "/漫剧图")
+        update_config(
+            session,
+            uid,
+            enabled=True,
+            account_mode="all",
+            weibo_account_ids=[],
+            auto_comment=True,
+            auto_tieba=False,
+            now=nine_am,
+        )
+        session.add_all(
+            [
+                LibraryItem(
+                    user_id=uid,
+                    prefix="001",
+                    name="第一部",
+                    finished=False,
+                    latest_episode=1,
+                    created_at=nine_am_utc,
+                    updated_at=nine_am_utc,
+                ),
+                LibraryItem(
+                    user_id=uid,
+                    prefix="002",
+                    name="第二部",
+                    finished=False,
+                    latest_episode=2,
+                    created_at=nine_am_utc,
+                    updated_at=nine_am_utc,
+                ),
+            ]
+        )
+        session.commit()
+
+        class RootRateLimitedAdapter:
+            def prepare(self, cookie: str) -> str:
+                return cookie
+
+            def list_dir(self, cookie: str, directory: str):
+                raise RateLimited("too many requests")
+
+        monkeypatch.setattr(
+            "app.services.weibo_manju.adapter_for",
+            lambda provider, http_client: RootRateLimitedAdapter(),
+        )
+        s_rl = scan_user_auto_publish(session, None, uid, nine_am, force=True)
+        assert s_rl.error == "网盘请求过于频繁，请稍后再试"
+        assert s_rl.enqueued == 0
+
+        # Mid-loop RateLimited on /漫剧图/002 preserves already-validated 001
+        class MidLoopRateLimitedAdapter:
+            def prepare(self, cookie: str) -> str:
+                return cookie
+
+            def list_dir(self, cookie: str, directory: str):
+                if directory == "/漫剧图":
+                    return [
+                        DirEntry(name="001", path="/漫剧图/001", is_dir=True),
+                        DirEntry(name="002", path="/漫剧图/002", is_dir=True),
+                    ]
+                if directory == "/漫剧图/001":
+                    return [
+                        DirEntry(name="1.jpg", path="/漫剧图/001/1.jpg", is_dir=False)
+                    ]
+                raise RateLimited("rate limit on 002")
+
+        monkeypatch.setattr(
+            "app.services.weibo_manju.adapter_for",
+            lambda provider, http_client: MidLoopRateLimitedAdapter(),
+        )
+        s_mid = scan_user_auto_publish(session, None, uid, nine_am, force=True)
+        session.commit()
+        assert s_mid.error == "网盘请求过于频繁，请稍后再试"
+        assert s_mid.enqueued == 1
+        enqueued_rows = session.scalars(
+            select(WeiboAutoPublishDispatch).where(
+                WeiboAutoPublishDispatch.user_id == uid
+            )
+        ).all()
+        assert [row.prefix for row in enqueued_rows] == ["001"]
+
+        # LoginRejected marks pan account expired
+        class LoginRejectedAdapter:
+            def prepare(self, cookie: str) -> str:
+                return cookie
+
+            def list_dir(self, cookie: str, directory: str):
+                raise LoginRejected("expired")
+
+        monkeypatch.setattr(
+            "app.services.weibo_manju.adapter_for",
+            lambda provider, http_client: LoginRejectedAdapter(),
+        )
+        s_auth = scan_user_auto_publish(session, None, uid, nine_am, force=True)
+        session.commit()
+        assert s_auth.error == "配图网盘登录已失效，请重新登录"
+        from app.models import PanAccount
+
+        pan_row = session.get(PanAccount, pan_id)
+        assert pan_row is not None
+        assert pan_row.status == "expired"
+
+
+def test_enqueue_auto_publish_scans_savepoint_rollback_on_db_error(client, monkeypatch):
+    from app.services import weibo_auto_publish as auto_svc
+
+    shanghai = ZoneInfo("Asia/Shanghai")
+    nine_am = datetime(2026, 12, 30, 9, 0, tzinfo=shanghai)
+    nine_am_utc = nine_am.astimezone(timezone.utc)
+
+    u_bad = register(client, email="auto-sp-bad@example.com", plan="paid")
+    u_good = register(client, email="auto-sp-good@example.com", plan="paid")
+
+    tree = {
+        "/漫剧图": [DirEntry(name="001", path="/漫剧图/001", is_dir=True)],
+        "/漫剧图/001": [
+            DirEntry(name="1.jpg", path="/漫剧图/001/1.jpg", is_dir=False)
+        ],
+    }
+    install_fake_pan(monkeypatch, tree, {})
+
+    with client.app.state.session_factory() as session:
+        for uid in (u_bad, u_good):
+            add_weibo_account(session, uid, f"wb-sp-{uid}", f"微博{uid}")
+            pan_id = add_pan_account(session, uid, "baidu")
+            seed_image_source(session, uid, pan_id, "/漫剧图")
+            auto_svc.update_config(
+                session,
+                uid,
+                enabled=True,
+                account_mode="all",
+                weibo_account_ids=[],
+                auto_comment=True,
+                auto_tieba=False,
+                now=nine_am,
+            )
+            session.add(
+                LibraryItem(
+                    user_id=uid,
+                    prefix="001",
+                    name=f"剧{uid}",
+                    finished=False,
+                    latest_episode=1,
+                    created_at=nine_am_utc,
+                    updated_at=nine_am_utc,
+                )
+            )
+        session.commit()
+
+        real_scan = auto_svc.scan_user_auto_publish
+
+        def scan_with_db_failure(sess, http_client, uid, now, *, force=False):
+            if uid == u_bad:
+                # Dirty the session inside u_bad's savepoint with a NOT NULL IntegrityError
+                sess.add(
+                    WeiboAutoPublishDispatch(
+                        user_id=uid,
+                        prefix=None,  # type: ignore[arg-type]
+                        publish_date="2026-12-30",
+                        dedup_key="2026-12-30:1:0",
+                        title_snapshot="bad",
+                        status="pending",
+                        scheduled_at=nine_am_utc,
+                    )
+                )
+                sess.flush()
+            return real_scan(sess, http_client, uid, now, force=force)
+
+        monkeypatch.setattr(auto_svc, "scan_user_auto_publish", scan_with_db_failure)
+
+        # Without savepoint rollback, u_good would crash with PendingRollbackError
+        total = auto_svc.enqueue_auto_publish_scans(session, None, nine_am)
+        session.commit()
+
+        assert total == 1
+        good_dispatches = session.scalars(
+            select(WeiboAutoPublishDispatch).where(
+                WeiboAutoPublishDispatch.user_id == u_good
+            )
+        ).all()
+        assert len(good_dispatches) == 1
