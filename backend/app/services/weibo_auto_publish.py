@@ -31,6 +31,7 @@ from app.services.weibo import WeiboServiceError, get_account as get_weibo_accou
 from app.services.weibo_manju import (
     _is_image_name,
     _open_pan_adapter,
+    create_manju_post_job,
     get_image_source,
 )
 
@@ -632,3 +633,144 @@ def enqueue_auto_publish_scans(
         except Exception:
             logger.exception("weibo_auto_publish scan failed user_id=%s", uid)
     return total_enqueued
+
+
+def list_dispatches(
+    session: Session, user_id: int, limit: int = 50
+) -> list[WeiboAutoPublishDispatch]:
+    """Return auto-publish dispatch records for a user ordered newest first."""
+    return list(
+        session.scalars(
+            select(WeiboAutoPublishDispatch)
+            .where(WeiboAutoPublishDispatch.user_id == user_id)
+            .order_by(
+                WeiboAutoPublishDispatch.scheduled_at.desc(),
+                WeiboAutoPublishDispatch.id.desc(),
+            )
+            .limit(limit)
+        ).all()
+    )
+
+
+def cancel_dispatch(
+    session: Session, user_id: int, dispatch_id: int, now: datetime
+) -> WeiboAutoPublishDispatch:
+    """Cancel a user's pending auto-publish dispatch record."""
+    moment = _aware(now)
+    row = session.get(WeiboAutoPublishDispatch, dispatch_id)
+    if row is None or row.user_id != user_id:
+        raise WeiboServiceError("调度记录不存在")
+    if row.status != "pending":
+        raise WeiboServiceError("仅待发送状态的记录可取消")
+    row.status = "cancelled"
+    row.error = "用户手动取消"
+    row.updated_at = moment
+    session.flush()
+    return row
+
+
+def reclaim_stale_auto_publish(session: Session, now: datetime) -> None:
+    """Mark running auto-publish dispatches older than 15 minutes as failed."""
+    moment = _aware(now)
+    cutoff = moment - timedelta(minutes=15)
+    rows = session.scalars(
+        select(WeiboAutoPublishDispatch).where(
+            WeiboAutoPublishDispatch.status == "running"
+        )
+    ).all()
+    for row in rows:
+        if _aware(row.updated_at) < cutoff:
+            row.status = "failed"
+            row.error = "worker 异常中断"
+            row.updated_at = moment
+
+
+def dispatch_due_auto_publish(session: Session, client, now: datetime) -> bool:
+    """Pick one due pending auto-publish dispatch, create its post job, and record outcome."""
+    moment = _aware(now)
+    row = session.scalars(
+        select(WeiboAutoPublishDispatch)
+        .where(
+            WeiboAutoPublishDispatch.status == "pending",
+            WeiboAutoPublishDispatch.scheduled_at <= moment,
+        )
+        .order_by(
+            WeiboAutoPublishDispatch.scheduled_at.asc(),
+            WeiboAutoPublishDispatch.id.asc(),
+        )
+        .limit(1)
+    ).first()
+    if row is None:
+        return False
+
+    dispatch_id = row.id
+    user_id = row.user_id
+    row.status = "running"
+    row.updated_at = moment
+    session.commit()
+
+    try:
+        config = session.scalars(
+            select(WeiboAutoPublishConfig).where(
+                WeiboAutoPublishConfig.user_id == user_id
+            )
+        ).first()
+        user = session.get(User, user_id)
+        if (
+            config is None
+            or not config.enabled
+            or user is None
+            or not can_use_paid_features(user, moment)
+        ):
+            row.status = "cancelled"
+            row.error = "自动发布已关闭或权限不可用"
+            row.updated_at = datetime.now(timezone.utc)
+            session.commit()
+            return False
+
+        valid_weibo = resolve_target_weibo_accounts(
+            session,
+            user_id,
+            config.account_mode,
+            parse_account_ids(config.weibo_account_ids_json),
+        )
+        weibo_ids = [acc.id for acc in valid_weibo]
+        if not weibo_ids and not config.auto_tieba:
+            row.status = "failed"
+            row.error = "无可用微博账号"
+            row.updated_at = datetime.now(timezone.utc)
+            session.commit()
+            return False
+
+        job = create_manju_post_job(
+            session,
+            client,
+            user_id,
+            title=row.title_snapshot,
+            code=row.prefix,
+            account_ids=weibo_ids,
+            weibo_texts=None,
+            now=moment,
+            auto_comment=bool(config.auto_comment),
+            auto_tieba=bool(config.auto_tieba),
+            tieba_forum=config.tieba_forum or None,
+            tieba_account_id=config.tieba_account_id,
+        )
+        row.job_id = job.id
+        row.status = "sent"
+        row.error = None
+        row.updated_at = datetime.now(timezone.utc)
+        session.commit()
+        return True
+    except Exception as error:
+        session.rollback()
+        failed_row = session.get(WeiboAutoPublishDispatch, dispatch_id)
+        if failed_row is not None:
+            failed_row.status = "failed"
+            failed_row.error = (str(error).strip() or "自动派发失败")[:500]
+            failed_row.updated_at = datetime.now(timezone.utc)
+            session.commit()
+        logger.exception(
+            "weibo_auto_publish dispatch failed dispatch_id=%s", dispatch_id
+        )
+        return False

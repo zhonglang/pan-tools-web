@@ -1061,3 +1061,440 @@ def test_enqueue_auto_publish_scans_savepoint_rollback_on_db_error(client, monke
             )
         ).all()
         assert len(good_dispatches) == 1
+
+
+def test_worker_dispatches_due_item_and_isolates_failures(client, monkeypatch):
+    import json
+
+    from app.models import Job, JobItem
+    from app.services.weibo_auto_publish import update_config
+    from app.worker import run_once
+    from tests.test_weibo_manju import _enable_doubao
+
+    get_settings = _enable_doubao(monkeypatch)
+    try:
+        shanghai = ZoneInfo("Asia/Shanghai")
+        nine_am = datetime(2026, 12, 30, 9, 0, tzinfo=shanghai)
+        nine_am_utc = nine_am.astimezone(timezone.utc)
+        ten_past_nine = nine_am_utc + timedelta(minutes=10)
+
+        user_id = register(client, email="auto-worker@example.com", plan="paid")
+
+        tree = {
+            "/漫剧图": [
+                DirEntry(name="001", path="/漫剧图/001", is_dir=True),
+                DirEntry(name="002", path="/漫剧图/002", is_dir=True),
+            ],
+            "/漫剧图/001": [
+                DirEntry(name="1.jpg", path="/漫剧图/001/1.jpg", is_dir=False)
+            ],
+            "/漫剧图/002": [
+                DirEntry(name="1.jpg", path="/漫剧图/002/1.jpg", is_dir=False)
+            ],
+        }
+        files = {
+            "/漫剧图/001/1.jpg": b"img-001",
+            "/漫剧图/002/1.jpg": b"img-002",
+        }
+        install_fake_pan(monkeypatch, tree, files)
+
+        chat_calls = {"count": 0}
+
+        def fake_chat(*args, **kwargs):
+            chat_calls["count"] += 1
+            if chat_calls["count"] == 1:
+                raise RuntimeError("豆包临时超时")
+            return json.dumps(
+                {
+                    "weibo": ["一号微博AI文案", "二号微博AI文案"],
+                    "tieba": {"title": "贴吧标题", "body": "贴吧正文"},
+                },
+                ensure_ascii=False,
+            )
+
+        monkeypatch.setattr("app.adapters.doubao.chat", fake_chat)
+
+        published_posts: list[tuple[str, int]] = []
+
+        def fake_publish_status(client_obj, cookie, text, images):
+            published_posts.append((text, len(images)))
+            idx = len(published_posts)
+            return {"idstr": f"wb-{idx}", "id": idx, "text": text}
+
+        monkeypatch.setattr("app.services.weibo.publish_status", fake_publish_status)
+
+        comment_calls: list[tuple[str, str]] = []
+
+        def fake_create_comment(client_obj, cookie, mid, content):
+            comment_calls.append((mid, content))
+            idx = len(comment_calls)
+            return {"idstr": f"c-{idx}", "id": f"c-{idx}"}
+
+        monkeypatch.setattr("app.services.weibo.create_comment", fake_create_comment)
+
+        with client.app.state.session_factory() as session:
+            add_weibo_account(session, user_id, "wb-w1", "微博一")
+            add_weibo_account(session, user_id, "wb-w2", "微博二")
+            pan_id = add_pan_account(session, user_id, "baidu")
+            seed_image_source(session, user_id, pan_id, "/漫剧图")
+            update_config(
+                session,
+                user_id,
+                enabled=True,
+                account_mode="all",
+                weibo_account_ids=[],
+                auto_comment=True,
+                auto_tieba=False,
+                now=nine_am,
+            )
+            session.add_all(
+                [
+                    LibraryItem(
+                        user_id=user_id,
+                        prefix="001",
+                        name="剧一",
+                        baidu_url="https://pan.baidu.com/s/link001",
+                        latest_episode=10,
+                        created_at=nine_am_utc,
+                        updated_at=nine_am_utc,
+                    ),
+                    LibraryItem(
+                        user_id=user_id,
+                        prefix="002",
+                        name="剧二",
+                        baidu_url="https://pan.baidu.com/s/link002",
+                        latest_episode=20,
+                        created_at=nine_am_utc,
+                        updated_at=nine_am_utc,
+                    ),
+                ]
+            )
+            session.commit()
+
+        # 9:00 AM: scans 001 (9:00) and 002 (9:10); dispatches 001 -> doubao fails
+        monkeypatch.setattr("app.worker.now_utc", lambda: nine_am_utc)
+        assert run_once(client.app.state.session_factory, None) is False
+
+        with client.app.state.session_factory() as session:
+            rows = list(
+                session.scalars(
+                    select(WeiboAutoPublishDispatch)
+                    .where(WeiboAutoPublishDispatch.user_id == user_id)
+                    .order_by(WeiboAutoPublishDispatch.prefix.asc())
+                ).all()
+            )
+            assert len(rows) == 2
+            d1, d2 = rows
+            assert d1.prefix == "001"
+            assert d1.status == "failed"
+            assert d1.error == "豆包临时超时"
+            assert d1.job_id is None
+
+            assert d2.prefix == "002"
+            assert d2.status == "pending"
+            assert _utc(d2.scheduled_at) == ten_past_nine
+
+        # 9:10 AM: dispatches 002, creates weibo_post Job, and executes it immediately
+        monkeypatch.setattr("app.worker.now_utc", lambda: ten_past_nine)
+        assert run_once(client.app.state.session_factory, None) is True
+
+        with client.app.state.session_factory() as session:
+            d2 = session.scalars(
+                select(WeiboAutoPublishDispatch).where(
+                    WeiboAutoPublishDispatch.user_id == user_id,
+                    WeiboAutoPublishDispatch.prefix == "002",
+                )
+            ).one()
+            assert d2.status == "sent"
+            assert d2.job_id is not None
+
+            job = session.get(Job, d2.job_id)
+            assert job is not None
+            assert job.type == "weibo_post"
+            assert job.status == "succeeded"
+
+            items = list(
+                session.scalars(
+                    select(JobItem)
+                    .where(JobItem.job_id == job.id)
+                    .order_by(JobItem.id.asc())
+                ).all()
+            )
+            assert len(items) == 2
+            assert all(item.status == "succeeded" for item in items)
+
+        assert [text for text, _ in published_posts] == [
+            "一号微博AI文案",
+            "二号微博AI文案",
+        ]
+        assert all(img_count == 1 for _, img_count in published_posts)
+        assert len(comment_calls) == 2
+        assert all("https://pan.baidu.com/s/link002" in content for _, content in comment_calls)
+    finally:
+        get_settings.cache_clear()
+
+
+def test_worker_account_mode_all_includes_newly_bound_account_and_optional_tieba(
+    client, monkeypatch
+):
+    import json
+
+    from app.models import Job, JobItem
+    from app.services.weibo_auto_publish import update_config
+    from app.worker import run_once
+    from tests.test_weibo_manju import _enable_doubao, add_tieba_account
+
+    get_settings = _enable_doubao(monkeypatch)
+    try:
+        shanghai = ZoneInfo("Asia/Shanghai")
+        nine_am = datetime(2026, 12, 30, 9, 0, tzinfo=shanghai)
+        nine_am_utc = nine_am.astimezone(timezone.utc)
+
+        user_id = register(client, email="auto-all-tb@example.com", plan="paid")
+        tree = {
+            "/漫剧图": [DirEntry(name="001", path="/漫剧图/001", is_dir=True)],
+            "/漫剧图/001": [
+                DirEntry(name="1.jpg", path="/漫剧图/001/1.jpg", is_dir=False)
+            ],
+        }
+        install_fake_pan(monkeypatch, tree, {"/漫剧图/001/1.jpg": b"pic-001"})
+
+        monkeypatch.setattr(
+            "app.adapters.doubao.chat",
+            lambda *args, **kwargs: json.dumps(
+                {
+                    "weibo": ["微博文案A", "微博文案B"],
+                    "tieba": {"title": "贴吧标题", "body": "贴吧正文"},
+                },
+                ensure_ascii=False,
+            ),
+        )
+        monkeypatch.setattr(
+            "app.services.weibo.publish_status",
+            lambda client_obj, cookie, text, images: {
+                "idstr": "wb-ok",
+                "id": 1,
+                "text": text,
+            },
+        )
+        monkeypatch.setattr(
+            "app.services.weibo.create_comment",
+            lambda client_obj, cookie, mid, content: {"idstr": "c-ok", "id": "c-ok"},
+        )
+        monkeypatch.setattr(
+            "app.services.weibo.tieba_create_thread",
+            lambda client_obj, cookie, *, forum, title, content, images=None: {
+                "tid": "555",
+                "fid": "66",
+                "forum": forum,
+                "url": "https://tieba.baidu.com/p/555",
+            },
+        )
+        monkeypatch.setattr(
+            "app.services.weibo.tieba_create_reply",
+            lambda client_obj, cookie, *, forum, fid, tid, content: {
+                "pid": "p1",
+                "tid": tid,
+            },
+        )
+        monkeypatch.setattr(
+            "app.services.weibo_manju.resolve_post_forum",
+            lambda session, client_obj, uid, account, preferred=None: (
+                (preferred or "").strip() or "默认吧"
+            ),
+        )
+
+        with client.app.state.session_factory() as session:
+            add_weibo_account(session, user_id, "wb-init", "初始微博")
+            tb_id = add_tieba_account(session, user_id, "tb-1", "贴吧号")
+            pan_id = add_pan_account(session, user_id, "baidu")
+            seed_image_source(session, user_id, pan_id, "/漫剧图")
+
+            update_config(
+                session,
+                user_id,
+                enabled=True,
+                account_mode="all",
+                weibo_account_ids=[],
+                auto_comment=True,
+                auto_tieba=True,
+                tieba_account_id=tb_id,
+                tieba_forum="漫剧吧",
+                now=nine_am,
+            )
+
+            # Bind a 2nd Weibo account before dispatch time
+            add_weibo_account(session, user_id, "wb-new", "新增微博")
+
+            session.add(
+                LibraryItem(
+                    user_id=user_id,
+                    prefix="001",
+                    name="新剧",
+                    baidu_url="https://pan.baidu.com/s/tb001",
+                    latest_episode=5,
+                    created_at=nine_am_utc,
+                    updated_at=nine_am_utc,
+                )
+            )
+            session.commit()
+
+        monkeypatch.setattr("app.worker.now_utc", lambda: nine_am_utc)
+        assert run_once(client.app.state.session_factory, None) is True
+
+        with client.app.state.session_factory() as session:
+            dispatch = session.scalars(
+                select(WeiboAutoPublishDispatch).where(
+                    WeiboAutoPublishDispatch.user_id == user_id
+                )
+            ).one()
+            assert dispatch.status == "sent"
+            assert dispatch.job_id is not None
+
+            job = session.get(Job, dispatch.job_id)
+            assert job is not None
+            assert job.status == "succeeded"
+
+            items = list(
+                session.scalars(
+                    select(JobItem)
+                    .where(JobItem.job_id == job.id)
+                    .order_by(JobItem.id.asc())
+                ).all()
+            )
+            assert len(items) == 3
+            assert all(item.status == "succeeded" for item in items)
+    finally:
+        get_settings.cache_clear()
+
+
+def test_disable_cancels_pending_and_reclaim_stale_running(client):
+    from app.services.weibo_auto_publish import (
+        cancel_dispatch,
+        list_dispatches,
+        reclaim_stale_auto_publish,
+        update_config,
+    )
+
+    shanghai = ZoneInfo("Asia/Shanghai")
+    now = datetime(2026, 12, 30, 10, 0, tzinfo=shanghai)
+    now_utc = now.astimezone(timezone.utc)
+
+    user_id = register(client, email="auto-cancel-reclaim@example.com", plan="paid")
+    other_id = register(client, email="auto-other@example.com", plan="paid")
+
+    with client.app.state.session_factory() as session:
+        add_weibo_account(session, user_id, "wb-cr", "微博CR")
+        pan_id = add_pan_account(session, user_id, "baidu")
+        seed_image_source(session, user_id, pan_id, "/漫剧图")
+        update_config(
+            session,
+            user_id,
+            enabled=True,
+            account_mode="all",
+            weibo_account_ids=[],
+            auto_comment=True,
+            auto_tieba=False,
+            now=now,
+        )
+
+        pending_manual = WeiboAutoPublishDispatch(
+            user_id=user_id,
+            prefix="001",
+            publish_date="2026-12-30",
+            dedup_key="2026-12-30:1:0",
+            title_snapshot="待取消一",
+            status="pending",
+            scheduled_at=now_utc,
+            updated_at=now_utc,
+        )
+        pending_disable = WeiboAutoPublishDispatch(
+            user_id=user_id,
+            prefix="002",
+            publish_date="2026-12-30",
+            dedup_key="2026-12-30:2:0",
+            title_snapshot="待禁用取消",
+            status="pending",
+            scheduled_at=now_utc + timedelta(minutes=10),
+            updated_at=now_utc,
+        )
+        sent_row = WeiboAutoPublishDispatch(
+            user_id=user_id,
+            prefix="003",
+            publish_date="2026-12-30",
+            dedup_key="2026-12-30:3:0",
+            title_snapshot="已发送",
+            status="sent",
+            scheduled_at=now_utc,
+            updated_at=now_utc,
+        )
+        stale_running = WeiboAutoPublishDispatch(
+            user_id=user_id,
+            prefix="004",
+            publish_date="2026-12-30",
+            dedup_key="2026-12-30:4:0",
+            title_snapshot="超时运行",
+            status="running",
+            scheduled_at=now_utc - timedelta(minutes=30),
+            updated_at=now_utc - timedelta(minutes=16),
+        )
+        fresh_running = WeiboAutoPublishDispatch(
+            user_id=user_id,
+            prefix="005",
+            publish_date="2026-12-30",
+            dedup_key="2026-12-30:5:0",
+            title_snapshot="正常运行",
+            status="running",
+            scheduled_at=now_utc - timedelta(minutes=5),
+            updated_at=now_utc - timedelta(minutes=5),
+        )
+        session.add_all(
+            [pending_manual, pending_disable, sent_row, stale_running, fresh_running]
+        )
+        session.commit()
+
+        # cancel_dispatch: cancels pending
+        cancelled = cancel_dispatch(session, user_id, pending_manual.id, now)
+        session.commit()
+        assert cancelled.status == "cancelled"
+        assert cancelled.error == "用户手动取消"
+
+        # cancel_dispatch: rejects non-pending
+        with pytest.raises(WeiboServiceError):
+            cancel_dispatch(session, user_id, sent_row.id, now)
+
+        # cancel_dispatch: rejects non-owned / non-existent
+        with pytest.raises(WeiboServiceError):
+            cancel_dispatch(session, other_id, pending_disable.id, now)
+        with pytest.raises(WeiboServiceError):
+            cancel_dispatch(session, user_id, 999999, now)
+
+        # reclaim_stale_auto_publish: marks >15min running as failed, keeps <15min running
+        reclaim_stale_auto_publish(session, now)
+        session.commit()
+        session.refresh(stale_running)
+        session.refresh(fresh_running)
+        assert stale_running.status == "failed"
+        assert stale_running.error == "worker 异常中断"
+        assert fresh_running.status == "running"
+
+        # Disabling enabled cancels remaining pending dispatches
+        update_config(
+            session,
+            user_id,
+            enabled=False,
+            account_mode="all",
+            weibo_account_ids=[],
+            auto_comment=True,
+            auto_tieba=False,
+            now=now + timedelta(minutes=1),
+        )
+        session.commit()
+        session.refresh(pending_disable)
+        session.refresh(sent_row)
+        assert pending_disable.status == "cancelled"
+        assert pending_disable.error == "用户关闭自动发布"
+        assert sent_row.status == "sent"
+
+        listed = list_dispatches(session, user_id, limit=3)
+        assert [row.prefix for row in listed] == ["002", "003", "001"]
