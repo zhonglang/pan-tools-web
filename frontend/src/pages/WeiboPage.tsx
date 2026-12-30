@@ -942,6 +942,7 @@ export default function WeiboPage({ user }: { user: User }) {
             <WeiboAutoPublishPanel
               weiboAccounts={accounts}
               tiebaAccounts={tiebaAccounts}
+              accountsLoading={loading}
               onError={setError}
               onNotice={setNotice}
             />

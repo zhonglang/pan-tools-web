@@ -11,6 +11,7 @@ import {
 type Props = {
   weiboAccounts: WeiboAccount[];
   tiebaAccounts: TiebaAccount[];
+  accountsLoading: boolean;
   onError: (message: string) => void;
   onNotice: (message: string) => void;
 };
@@ -21,12 +22,22 @@ const shanghaiTimeFormatter = new Intl.DateTimeFormat("zh-CN", {
   day: "2-digit",
   hour: "2-digit",
   minute: "2-digit",
-  hour12: false,
+  hourCycle: "h23",
 });
+
+function parseUtcIso(value: string): Date {
+  const trimmed = value.trim();
+  const hasZone = /(?:[zZ]|[+-]\d{2}:?\d{2})$/.test(trimmed);
+  const normalized =
+    !hasZone && /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/.test(trimmed)
+      ? `${trimmed.replace(" ", "T")}Z`
+      : trimmed;
+  return new Date(normalized);
+}
 
 function formatShanghaiTime(value: string | null) {
   if (!value) return "—";
-  const date = new Date(value);
+  const date = parseUtcIso(value);
   if (Number.isNaN(date.getTime())) return value;
   return shanghaiTimeFormatter.format(date);
 }
@@ -52,14 +63,17 @@ function sameNumberSet(a: number[], b: number[]) {
 export default function WeiboAutoPublishPanel({
   weiboAccounts,
   tiebaAccounts,
+  accountsLoading,
   onError,
   onNotice,
 }: Props) {
   const [loading, setLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [loadErrorMessage, setLoadErrorMessage] = useState("");
   const [refreshing, setRefreshing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [scanning, setScanning] = useState(false);
-  const [cancellingId, setCancellingId] = useState<number | null>(null);
+  const [cancellingIds, setCancellingIds] = useState<Set<number>>(() => new Set());
 
   const [savedConfig, setSavedConfig] = useState<WeiboAutoPublishConfig | null>(null);
   const [dispatches, setDispatches] = useState<WeiboAutoPublishDispatch[]>([]);
@@ -75,6 +89,18 @@ export default function WeiboAutoPublishPanel({
 
   const [tiebaForums, setTiebaForums] = useState<{ name: string; fid: string }[]>([]);
   const [tiebaForumsLoading, setTiebaForumsLoading] = useState(false);
+
+  const mountedRef = useRef(true);
+  const stateSeqRef = useRef(0);
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const validWeiboAccounts = useMemo(
     () => weiboAccounts.filter((row) => row.status === "valid"),
@@ -97,9 +123,13 @@ export default function WeiboAutoPublishPanel({
 
   const loadState = useCallback(
     async (syncForm: boolean) => {
+      const seq = ++stateSeqRef.current;
       const state = await api.weiboAutoPublishState();
+      if (!mountedRef.current || seq !== stateSeqRef.current) return;
       setSavedConfig(state.config);
       setDispatches(state.dispatches);
+      setLoadFailed(false);
+      setLoadErrorMessage("");
       if (syncForm) {
         applyConfigToForm(state.config);
       }
@@ -107,29 +137,31 @@ export default function WeiboAutoPublishPanel({
     [applyConfigToForm],
   );
 
-  const onErrorRef = useRef(onError);
-  onErrorRef.current = onError;
-
-  useEffect(() => {
-    let cancelled = false;
+  const runInitialLoad = useCallback(async () => {
     setLoading(true);
-    loadState(true)
-      .catch((caught: unknown) => {
-        if (!cancelled) {
-          onErrorRef.current(caught instanceof Error ? caught.message : "加载定时自动发布配置失败");
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
+    setLoadFailed(false);
+    setLoadErrorMessage("");
+    onErrorRef.current("");
+    try {
+      await loadState(true);
+    } catch (caught: unknown) {
+      if (!mountedRef.current) return;
+      const msg = caught instanceof Error ? caught.message : "加载定时自动发布配置失败";
+      setLoadFailed(true);
+      setLoadErrorMessage(msg);
+      onErrorRef.current(msg);
+    } finally {
+      if (mountedRef.current) setLoading(false);
+    }
   }, [loadState]);
 
-  // Keep a valid default Tieba account selected when autoTieba is enabled
   useEffect(() => {
-    if (!autoTieba) return;
+    void runInitialLoad();
+  }, [runInitialLoad]);
+
+  // Keep a valid default Tieba account selected once accounts & config have loaded
+  useEffect(() => {
+    if (accountsLoading || savedConfig === null || !autoTieba) return;
     if (
       tiebaAccountId != null &&
       validTiebaAccounts.some((account) => account.id === tiebaAccountId)
@@ -139,8 +171,9 @@ export default function WeiboAutoPublishPanel({
     const fallbackId = validTiebaAccounts[0]?.id ?? null;
     if (fallbackId !== tiebaAccountId) {
       setTiebaAccountId(fallbackId);
+      setTiebaForum("");
     }
-  }, [autoTieba, tiebaAccountId, validTiebaAccounts]);
+  }, [accountsLoading, savedConfig, autoTieba, tiebaAccountId, validTiebaAccounts]);
 
   // Load Tieba forums when autoTieba + tiebaAccountId are active
   useEffect(() => {
@@ -155,7 +188,7 @@ export default function WeiboAutoPublishPanel({
     api
       .tiebaAccountForums(tiebaAccountId)
       .then((result) => {
-        if (cancelled) return;
+        if (cancelled || !mountedRef.current) return;
         const forums = result.forums || [];
         setTiebaForums(forums);
         setTiebaForum((current) => {
@@ -166,12 +199,13 @@ export default function WeiboAutoPublishPanel({
         });
       })
       .catch((caught: unknown) => {
-        if (cancelled) return;
+        if (cancelled || !mountedRef.current) return;
         setTiebaForums([]);
+        setTiebaForum("");
         onErrorRef.current(caught instanceof Error ? caught.message : "读取关注贴吧失败");
       })
       .finally(() => {
-        if (!cancelled) setTiebaForumsLoading(false);
+        if (!cancelled && mountedRef.current) setTiebaForumsLoading(false);
       });
     return () => {
       cancelled = true;
@@ -182,6 +216,14 @@ export default function WeiboAutoPublishPanel({
     const validSet = new Set(validWeiboAccounts.map((row) => row.id));
     return selectedWeiboIds.filter((id) => validSet.has(id));
   }, [selectedWeiboIds, validWeiboAccounts]);
+
+  const selectedExpiredWeiboAccounts = useMemo(
+    () =>
+      weiboAccounts.filter(
+        (row) => row.status !== "valid" && selectedWeiboIds.includes(row.id),
+      ),
+    [weiboAccounts, selectedWeiboIds],
+  );
 
   const hasUnsavedChanges = useMemo(() => {
     if (!savedConfig) return false;
@@ -225,7 +267,14 @@ export default function WeiboAutoPublishPanel({
     }
   }
 
+  function handleSelectTiebaAccount(accountId: number) {
+    if (accountId === tiebaAccountId) return;
+    setTiebaAccountId(accountId);
+    setTiebaForum("");
+  }
+
   async function handleSave() {
+    if (savedConfig === null) return;
     onError("");
     onNotice("");
     if (enabled && accountMode === "selected" && selectedValidWeiboIds.length === 0 && !autoTieba) {
@@ -236,8 +285,13 @@ export default function WeiboAutoPublishPanel({
       onError("已开启同时发布到贴吧，请先绑定有效的贴吧账号");
       return;
     }
+    if (autoTieba && (tiebaForumsLoading || !tiebaForum.trim())) {
+      onError(tiebaForumsLoading ? "正在加载关注贴吧，请稍候再保存" : "请选择目标贴吧后再保存");
+      return;
+    }
 
     setSaving(true);
+    const seq = ++stateSeqRef.current;
     try {
       const state = await api.saveWeiboAutoPublish({
         enabled,
@@ -248,14 +302,16 @@ export default function WeiboAutoPublishPanel({
         tieba_account_id: autoTieba ? tiebaAccountId : null,
         tieba_forum: autoTieba ? tiebaForum.trim() : "",
       });
+      if (!mountedRef.current || seq !== stateSeqRef.current) return;
       setSavedConfig(state.config);
       setDispatches(state.dispatches);
       applyConfigToForm(state.config);
       onNotice(state.config.enabled ? "定时自动发布配置已保存并启用" : "定时自动发布配置已保存（已关闭）");
     } catch (caught) {
+      if (!mountedRef.current) return;
       onError(caught instanceof Error ? caught.message : "保存定时自动发布配置失败");
     } finally {
-      setSaving(false);
+      if (mountedRef.current) setSaving(false);
     }
   }
 
@@ -267,20 +323,31 @@ export default function WeiboAutoPublishPanel({
     onError("");
     onNotice("");
     setScanning(true);
+    const seq = ++stateSeqRef.current;
     try {
       const res = await api.scanWeiboAutoPublish();
+      if (!mountedRef.current || seq !== stateSeqRef.current) return;
       setSavedConfig(res.config);
       setDispatches(res.dispatches);
-      onNotice(
-        `扫描完成：今日更新 ${res.scanned_today} 部，本次入队 ${res.enqueued} 部（跳过无配图 ${res.skipped_no_images} 部 / 已发送 ${res.skipped_dedup} 部）`,
-      );
       if (res.error) {
         onError(res.error);
+      } else {
+        const skippedParts = [
+          `跳过无配图 ${res.skipped_no_images} 部`,
+          `已发送 ${res.skipped_dedup} 部`,
+        ];
+        if (res.skipped_invalid > 0) {
+          skippedParts.push(`无效条目 ${res.skipped_invalid} 部`);
+        }
+        onNotice(
+          `扫描完成：今日更新 ${res.scanned_today} 部，本次入队 ${res.enqueued} 部（${skippedParts.join(" / ")}）`,
+        );
       }
     } catch (caught) {
+      if (!mountedRef.current) return;
       onError(caught instanceof Error ? caught.message : "扫描今日更新失败");
     } finally {
-      setScanning(false);
+      if (mountedRef.current) setScanning(false);
     }
   }
 
@@ -288,25 +355,35 @@ export default function WeiboAutoPublishPanel({
     onError("");
     setRefreshing(true);
     try {
-      await loadState(false);
+      await loadState(savedConfig === null);
     } catch (caught) {
+      if (!mountedRef.current) return;
       onError(caught instanceof Error ? caught.message : "刷新调度队列失败");
     } finally {
-      setRefreshing(false);
+      if (mountedRef.current) setRefreshing(false);
     }
   }
 
   async function handleCancelDispatch(row: WeiboAutoPublishDispatch) {
     onError("");
-    setCancellingId(row.id);
+    setCancellingIds((prev) => new Set(prev).add(row.id));
+    ++stateSeqRef.current;
     try {
       const updated = await api.cancelWeiboAutoPublishDispatch(row.id);
+      if (!mountedRef.current) return;
       setDispatches((current) => current.map((item) => (item.id === updated.id ? updated : item)));
       onNotice(`已取消「${row.title_snapshot}」的待发送任务`);
     } catch (caught) {
+      if (!mountedRef.current) return;
       onError(caught instanceof Error ? caught.message : "取消待发送任务失败");
     } finally {
-      setCancellingId(null);
+      if (mountedRef.current) {
+        setCancellingIds((prev) => {
+          const next = new Set(prev);
+          next.delete(row.id);
+          return next;
+        });
+      }
     }
   }
 
@@ -335,7 +412,7 @@ export default function WeiboAutoPublishPanel({
             </p>
           </div>
           {savedConfig?.last_scanned_at ? (
-            <span className="shrink-0 rounded-full bg-muted px-3 py-1 text-xs text-ink/70">
+            <span className="shrink-0 rounded-full bg-muted px-3 py-1 text-xs tabular-nums text-ink/70">
               上次扫描：{formatShanghaiTime(savedConfig.last_scanned_at)}
             </span>
           ) : null}
@@ -343,6 +420,19 @@ export default function WeiboAutoPublishPanel({
 
         {loading ? (
           <p className="mt-4 text-sm text-ink/50">正在加载配置…</p>
+        ) : loadFailed || savedConfig === null ? (
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50/70 px-4 py-3.5">
+            <div className="text-sm text-danger">
+              {loadErrorMessage || "加载定时自动发布配置失败，请重试"}
+            </div>
+            <button
+              type="button"
+              className="btn btn-secondary !h-9 !px-3.5 !text-xs"
+              onClick={() => void runInitialLoad()}
+            >
+              重新加载
+            </button>
+          </div>
         ) : (
           <div className="mt-4 space-y-5">
             {/* 总开关 */}
@@ -430,7 +520,7 @@ export default function WeiboAutoPublishPanel({
               </div>
 
               {accountMode === "selected" ? (
-                <div className="pt-1">
+                <div className="space-y-2 pt-1">
                   <div className="flex flex-wrap gap-1.5">
                     {validWeiboAccounts.map((account) => {
                       const active = selectedValidWeiboIds.includes(account.id);
@@ -453,6 +543,20 @@ export default function WeiboAutoPublishPanel({
                       <p className="text-xs text-ink/45">暂无可用微博账号，请先在左侧绑定</p>
                     ) : null}
                   </div>
+                  {selectedExpiredWeiboAccounts.length > 0 ? (
+                    <div className="flex flex-wrap items-center gap-1.5 text-xs text-amber-700">
+                      <span>已选失效账号（重扫恢复前不会派发）：</span>
+                      {selectedExpiredWeiboAccounts.map((account) => (
+                        <span
+                          key={`auto-wb-expired-${account.id}`}
+                          className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2.5 py-0.5 text-xs font-medium text-amber-800"
+                        >
+                          <span>{account.screen_name}</span>
+                          <span className="rounded bg-amber-200/70 px-1 text-[10px]">已过期</span>
+                        </span>
+                      ))}
+                    </div>
+                  ) : null}
                 </div>
               ) : null}
             </div>
@@ -491,7 +595,7 @@ export default function WeiboAutoPublishPanel({
                           <button
                             key={`auto-tb-${account.id}`}
                             type="button"
-                            onClick={() => setTiebaAccountId(account.id)}
+                            onClick={() => handleSelectTiebaAccount(account.id)}
                             className={`rounded-full px-3 py-1 text-xs font-medium transition ${
                               active
                                 ? "bg-primary text-white"
@@ -536,7 +640,7 @@ export default function WeiboAutoPublishPanel({
             {/* 操作按钮 */}
             <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line/60 pt-4">
               <div className="text-xs text-ink/55">
-                {!savedConfig?.enabled
+                {!savedConfig.enabled
                   ? "请先开启自动发布开关并点击「保存配置」后再扫描"
                   : hasUnsavedChanges
                     ? "当前配置有未保存修改，请先保存后再扫描"
@@ -577,7 +681,7 @@ export default function WeiboAutoPublishPanel({
           <button
             type="button"
             className="btn btn-secondary !h-8 !rounded-lg !px-3 !text-xs !font-medium"
-            disabled={loading || refreshing}
+            disabled={loading || refreshing || saving || scanning}
             onClick={() => void handleRefresh()}
           >
             {refreshing ? "刷新中…" : "刷新"}
@@ -586,6 +690,8 @@ export default function WeiboAutoPublishPanel({
 
         {loading ? (
           <p className="mt-4 text-sm text-ink/50">正在加载调度记录…</p>
+        ) : loadFailed || savedConfig === null ? (
+          <p className="mt-4 text-sm text-ink/50">配置加载失败，请先重新加载</p>
         ) : dispatches.length === 0 ? (
           <p className="mt-4 rounded-xl border border-dashed border-line px-4 py-8 text-center text-sm text-ink/45">
             暂无定时调度记录，开启自动发布并扫描后将在此展示待发队列与历史状态
@@ -597,6 +703,7 @@ export default function WeiboAutoPublishPanel({
                 label: row.status,
                 badgeClass: "border-line bg-muted text-ink/70",
               };
+              const isCancelling = cancellingIds.has(row.id);
               return (
                 <article
                   key={row.id}
@@ -617,7 +724,9 @@ export default function WeiboAutoPublishPanel({
                       </span>
                     </div>
                     <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-ink/55">
-                      <span>计划时间：{formatShanghaiTime(row.scheduled_at)}</span>
+                      <span className="tabular-nums">
+                        计划时间：{formatShanghaiTime(row.scheduled_at)}
+                      </span>
                       {row.error ? (
                         <span className="text-danger">{row.error}</span>
                       ) : null}
@@ -629,10 +738,10 @@ export default function WeiboAutoPublishPanel({
                       <button
                         type="button"
                         className="btn btn-secondary !h-8 !rounded-lg !px-3 !text-xs !font-medium"
-                        disabled={cancellingId === row.id}
+                        disabled={isCancelling}
                         onClick={() => void handleCancelDispatch(row)}
                       >
-                        {cancellingId === row.id ? "取消中…" : "取消"}
+                        {isCancelling ? "取消中…" : "取消"}
                       </button>
                     ) : null}
                     {row.job_id != null ? (
