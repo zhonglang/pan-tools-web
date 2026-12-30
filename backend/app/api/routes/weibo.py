@@ -10,10 +10,17 @@ from app.adapters.weibo import WeiboApiError, fetch_profile
 from app.api.routes.transfers import to_job
 from app.core.deps import get_current_user, get_db, now_utc
 from app.crud.jobs import items_for
-from app.models import User
+from app.models import User, WeiboAutoPublishConfig, WeiboAutoPublishDispatch
 from app.pans.weibo_login import QrLoginFailed, poll_qr, start_qr
 from app.schemas import JobOut
 from app.schemas.weibo import OkOut, WeiboAccountOut, WeiboLoginOut, WeiboLoginStartIn
+from app.schemas.weibo_auto_publish import (
+    WeiboAutoPublishConfigIn,
+    WeiboAutoPublishConfigOut,
+    WeiboAutoPublishDispatchOut,
+    WeiboAutoPublishScanOut,
+    WeiboAutoPublishStateOut,
+)
 from app.schemas.weibo_manju import (
     WeiboManjuCodeItemOut,
     WeiboManjuCodesOut,
@@ -39,6 +46,14 @@ from app.services.weibo import (
     list_accounts,
     retry_failed_post,
     upsert_account,
+)
+from app.services.weibo_auto_publish import (
+    cancel_dispatch,
+    get_or_create_config,
+    list_dispatches,
+    parse_account_ids,
+    scan_user_auto_publish,
+    update_config,
 )
 from app.services.weibo_manju import (
     create_manju_post_job,
@@ -401,3 +416,137 @@ def create_manju_post(
         session.rollback()
         raise HTTPException(status_code=422, detail=str(error)) from error
     return to_job(job, items_for(session, job.id))
+
+
+def _auto_config_out(row: WeiboAutoPublishConfig) -> WeiboAutoPublishConfigOut:
+    return WeiboAutoPublishConfigOut(
+        enabled=bool(row.enabled),
+        account_mode=row.account_mode,  # type: ignore[arg-type]
+        weibo_account_ids=parse_account_ids(row.weibo_account_ids_json),
+        auto_comment=bool(row.auto_comment),
+        auto_tieba=bool(row.auto_tieba),
+        tieba_account_id=row.tieba_account_id,
+        tieba_forum=row.tieba_forum or "",
+        scan_interval_minutes=row.scan_interval_minutes,
+        post_interval_minutes=row.post_interval_minutes,
+        last_scanned_at=row.last_scanned_at,
+    )
+
+
+def _auto_dispatch_out(row: WeiboAutoPublishDispatch) -> WeiboAutoPublishDispatchOut:
+    return WeiboAutoPublishDispatchOut(
+        id=row.id,
+        library_item_id=row.library_item_id,
+        prefix=row.prefix,
+        publish_date=row.publish_date,
+        dedup_key=row.dedup_key,
+        title_snapshot=row.title_snapshot,
+        status=row.status,
+        scheduled_at=row.scheduled_at,
+        job_id=row.job_id,
+        error=row.error,
+        created_at=row.created_at,
+        updated_at=row.updated_at,
+    )
+
+
+def _auto_state_out(
+    session: Session, user_id: int, cfg: WeiboAutoPublishConfig
+) -> WeiboAutoPublishStateOut:
+    return WeiboAutoPublishStateOut(
+        config=_auto_config_out(cfg),
+        dispatches=[
+            _auto_dispatch_out(row) for row in list_dispatches(session, user_id)
+        ],
+    )
+
+
+@router.get("/manju/auto-publish", response_model=WeiboAutoPublishStateOut)
+def get_manju_auto_publish(
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_db),
+    now: datetime = Depends(now_utc),
+):
+    _paid(user)
+    cfg = get_or_create_config(session, user.id, now)
+    session.commit()
+    return _auto_state_out(session, user.id, cfg)
+
+
+@router.put("/manju/auto-publish", response_model=WeiboAutoPublishStateOut)
+def put_manju_auto_publish(
+    body: WeiboAutoPublishConfigIn,
+    request: Request,
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_db),
+    now: datetime = Depends(now_utc),
+):
+    _paid(user)
+    try:
+        cfg = update_config(
+            session,
+            user.id,
+            enabled=body.enabled,
+            account_mode=body.account_mode,
+            weibo_account_ids=body.weibo_account_ids,
+            auto_comment=body.auto_comment,
+            auto_tieba=body.auto_tieba,
+            tieba_account_id=body.tieba_account_id,
+            tieba_forum=body.tieba_forum,
+            now=now,
+            client=_pan_client(request),
+        )
+        session.commit()
+    except WeiboServiceError as error:
+        session.rollback()
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    return _auto_state_out(session, user.id, cfg)
+
+
+@router.post("/manju/auto-publish/scan", response_model=WeiboAutoPublishScanOut)
+def scan_manju_auto_publish(
+    request: Request,
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_db),
+    now: datetime = Depends(now_utc),
+):
+    _paid(user)
+    summary = scan_user_auto_publish(
+        session, _pan_client(request), user.id, now, force=True
+    )
+    session.commit()
+    cfg = get_or_create_config(session, user.id, now)
+    return WeiboAutoPublishScanOut(
+        scanned_today=summary.scanned_today,
+        enqueued=summary.enqueued,
+        skipped_dedup=summary.skipped_dedup,
+        skipped_no_images=summary.skipped_no_images,
+        skipped_invalid=summary.skipped_invalid,
+        error=summary.error,
+        config=_auto_config_out(cfg),
+        dispatches=[
+            _auto_dispatch_out(row) for row in list_dispatches(session, user.id)
+        ],
+    )
+
+
+@router.post(
+    "/manju/auto-publish/dispatches/{dispatch_id}/cancel",
+    response_model=WeiboAutoPublishDispatchOut,
+)
+def cancel_manju_auto_publish_dispatch(
+    dispatch_id: int,
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_db),
+    now: datetime = Depends(now_utc),
+):
+    _paid(user)
+    try:
+        row = cancel_dispatch(session, user.id, dispatch_id, now)
+        session.commit()
+    except WeiboServiceError as error:
+        session.rollback()
+        detail = str(error)
+        status_code = 404 if detail == "调度记录不存在" else 422
+        raise HTTPException(status_code=status_code, detail=detail) from error
+    return _auto_dispatch_out(row)

@@ -1832,3 +1832,115 @@ def test_scan_and_dispatch_numeric_equivalent_folder(client, monkeypatch):
         assert published_posts == [("数字等价目录文案", 1)]
     finally:
         get_settings.cache_clear()
+
+
+def test_auto_publish_api_lifecycle(client, monkeypatch):
+    register(client, email="free-auto@example.com", plan="free")
+    free_res = client.get("/api/weibo/manju/auto-publish")
+    assert free_res.status_code == 403
+
+    other_uid = register(client, email="other-auto-api@example.com", plan="paid")
+    with client.app.state.session_factory() as session:
+        other_dispatch = WeiboAutoPublishDispatch(
+            user_id=other_uid,
+            prefix="888",
+            publish_date="2026-12-30",
+            dedup_key="2026-12-30:1:0",
+            title_snapshot="他人任务",
+            status="pending",
+            scheduled_at=datetime.now(timezone.utc),
+        )
+        session.add(other_dispatch)
+        session.commit()
+        other_dispatch_id = other_dispatch.id
+
+    paid_uid = register(client, email="paid-auto@example.com", plan="paid")
+
+    get_res = client.get("/api/weibo/manju/auto-publish")
+    assert get_res.status_code == 200
+    body = get_res.json()
+    assert body["config"]["enabled"] is False
+    assert body["dispatches"] == []
+
+    invalid_put = client.put(
+        "/api/weibo/manju/auto-publish",
+        json={
+            "enabled": True,
+            "account_mode": "all",
+            "weibo_account_ids": [],
+            "auto_comment": True,
+            "auto_tieba": False,
+        },
+    )
+    assert invalid_put.status_code == 422
+
+    tree = {
+        "/漫剧图": [DirEntry(name="001", path="/漫剧图/001", is_dir=True)],
+        "/漫剧图/001": [
+            DirEntry(name="cover.jpg", path="/漫剧图/001/cover.jpg", is_dir=False)
+        ],
+    }
+    install_fake_pan(monkeypatch, tree, {"/漫剧图/001/cover.jpg": b"img"})
+
+    now = datetime.now(timezone.utc)
+    with client.app.state.session_factory() as session:
+        wb_id = add_weibo_account(session, paid_uid, "wb-api", "微博API")
+        pan_id = add_pan_account(session, paid_uid, "baidu")
+        seed_image_source(session, paid_uid, pan_id, "/漫剧图")
+        session.add(
+            LibraryItem(
+                user_id=paid_uid,
+                prefix="001",
+                name="API测试漫剧",
+                baidu_url="https://pan.baidu.com/s/api001",
+                latest_episode=12,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        session.commit()
+
+    put_res = client.put(
+        "/api/weibo/manju/auto-publish",
+        json={
+            "enabled": True,
+            "account_mode": "selected",
+            "weibo_account_ids": [wb_id],
+            "auto_comment": True,
+            "auto_tieba": False,
+        },
+    )
+    assert put_res.status_code == 200
+    put_body = put_res.json()
+    assert put_body["config"]["enabled"] is True
+    assert put_body["config"]["account_mode"] == "selected"
+    assert put_body["config"]["weibo_account_ids"] == [wb_id]
+
+    scan_res = client.post("/api/weibo/manju/auto-publish/scan")
+    assert scan_res.status_code == 200
+    scan_body = scan_res.json()
+    assert scan_body["enqueued"] == 1
+    assert len(scan_body["dispatches"]) == 1
+    dispatch_id = scan_body["dispatches"][0]["id"]
+    assert scan_body["dispatches"][0]["status"] == "pending"
+
+    cancel_res = client.post(
+        f"/api/weibo/manju/auto-publish/dispatches/{dispatch_id}/cancel"
+    )
+    assert cancel_res.status_code == 200
+    assert cancel_res.json()["status"] == "cancelled"
+
+    missing_res = client.post(
+        "/api/weibo/manju/auto-publish/dispatches/999999/cancel"
+    )
+    assert missing_res.status_code == 404
+
+    non_owned_res = client.post(
+        f"/api/weibo/manju/auto-publish/dispatches/{other_dispatch_id}/cancel"
+    )
+    assert non_owned_res.status_code == 404
+
+    already_cancelled_res = client.post(
+        f"/api/weibo/manju/auto-publish/dispatches/{dispatch_id}/cancel"
+    )
+    assert already_cancelled_res.status_code == 422
