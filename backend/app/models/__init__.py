@@ -13,6 +13,10 @@ from app.models.upload import UploadTask
 from app.models.usage import DailyUsage
 from app.models.user import User
 from app.models.weibo import WeiboAccount
+from app.models.weibo_auto_publish import (
+    WeiboAutoPublishConfig,
+    WeiboAutoPublishDispatch,
+)
 from app.models.weibo_manju import WeiboManjuRun
 from app.models.weibo_manju_image import WeiboManjuImageSource
 
@@ -37,6 +41,8 @@ __all__ = [
     "UploadTask",
     "User",
     "WeiboAccount",
+    "WeiboAutoPublishConfig",
+    "WeiboAutoPublishDispatch",
     "WeiboManjuImageSource",
     "WeiboManjuRun",
 ]
