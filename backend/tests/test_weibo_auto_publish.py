@@ -213,6 +213,16 @@ def test_today_filter_and_title_formatting(client):
 
         assert build_dedup_key("2026-12-30", item_002) == "2026-12-30:90:0"
         assert build_dedup_key("2026-12-30", item_010) == "2026-12-30:60:1"
+        assert build_dedup_key("2026-12-30", item_005) == "2026-12-30:none:1"
+        assert build_dedup_key("2026-12-30", item_006) == "2026-12-30:none:0"
+        item_zero = LibraryItem(
+            user_id=user_id,
+            prefix="007",
+            name="零集剧",
+            finished=False,
+            latest_episode=0,
+        )
+        assert build_dedup_key("2026-12-30", item_zero) == "2026-12-30:0:0"
 
 
 def test_scan_stagger_ten_minutes_and_skip_missing_images(client, monkeypatch):
@@ -511,3 +521,324 @@ def test_update_config_validation_transitions_and_scan_errors(client, monkeypatc
         )
         assert err_summary.error is not None
         assert "pan timeout" in err_summary.error
+
+
+def test_tail_scheduling_sent_vs_pending(client, monkeypatch):
+    from app.services.weibo_auto_publish import (
+        scan_user_auto_publish,
+        update_config,
+    )
+
+    user_id = register(client, email="auto-tail@example.com", plan="paid")
+    shanghai = ZoneInfo("Asia/Shanghai")
+    nine_twenty = datetime(2026, 12, 30, 9, 20, tzinfo=shanghai)
+    nine_thirty = datetime(2026, 12, 30, 9, 30, tzinfo=shanghai)
+    ten_am = datetime(2026, 12, 30, 10, 0, tzinfo=shanghai)
+    ten_fifteen = datetime(2026, 12, 30, 10, 15, tzinfo=shanghai)
+
+    tree = {
+        "/漫剧图": [
+            DirEntry(name="001", path="/漫剧图/001", is_dir=True),
+            DirEntry(name="002", path="/漫剧图/002", is_dir=True),
+        ],
+        "/漫剧图/001": [
+            DirEntry(name="1.jpg", path="/漫剧图/001/1.jpg", is_dir=False)
+        ],
+        "/漫剧图/002": [
+            DirEntry(name="1.jpg", path="/漫剧图/002/1.jpg", is_dir=False)
+        ],
+    }
+    install_fake_pan(monkeypatch, tree, {})
+
+    with client.app.state.session_factory() as session:
+        add_weibo_account(session, user_id, "wb-tail", "微博尾巴")
+        pan_id = add_pan_account(session, user_id, "baidu")
+        seed_image_source(session, user_id, pan_id, "/漫剧图")
+        update_config(
+            session,
+            user_id,
+            enabled=True,
+            account_mode="all",
+            weibo_account_ids=[],
+            auto_comment=True,
+            auto_tieba=False,
+            now=nine_twenty,
+        )
+
+        # Previous dispatch is already "sent" (even with scheduled_at after nine_twenty)
+        session.add(
+            WeiboAutoPublishDispatch(
+                user_id=user_id,
+                prefix="099",
+                publish_date="2026-12-30",
+                dedup_key="2026-12-30:1:0",
+                title_snapshot="已发送剧",
+                status="sent",
+                scheduled_at=nine_thirty.astimezone(timezone.utc),
+            )
+        )
+        session.add(
+            LibraryItem(
+                user_id=user_id,
+                prefix="001",
+                name="新剧一",
+                finished=False,
+                latest_episode=1,
+                created_at=nine_twenty.astimezone(timezone.utc),
+                updated_at=nine_twenty.astimezone(timezone.utc),
+            )
+        )
+        session.commit()
+
+        # Only "pending" counts as tail -> starts right at nine_twenty
+        summary_one = scan_user_auto_publish(session, None, user_id, nine_twenty)
+        session.commit()
+        assert summary_one.enqueued == 1
+        d1 = session.scalars(
+            select(WeiboAutoPublishDispatch).where(
+                WeiboAutoPublishDispatch.user_id == user_id,
+                WeiboAutoPublishDispatch.prefix == "001",
+            )
+        ).one()
+        assert _utc(d1.scheduled_at) == nine_twenty.astimezone(timezone.utc)
+
+        # Add a "pending" tail at 10:15, then scan 002 at 10:00 -> scheduled at 10:25
+        session.add(
+            WeiboAutoPublishDispatch(
+                user_id=user_id,
+                prefix="098",
+                publish_date="2026-12-30",
+                dedup_key="2026-12-30:1:0",
+                title_snapshot="排队中剧",
+                status="pending",
+                scheduled_at=ten_fifteen.astimezone(timezone.utc),
+            )
+        )
+        session.add(
+            LibraryItem(
+                user_id=user_id,
+                prefix="002",
+                name="新剧二",
+                finished=False,
+                latest_episode=2,
+                created_at=ten_am.astimezone(timezone.utc),
+                updated_at=ten_am.astimezone(timezone.utc),
+            )
+        )
+        session.commit()
+
+        summary_two = scan_user_auto_publish(
+            session, None, user_id, ten_am, force=True
+        )
+        session.commit()
+        assert summary_two.enqueued == 1
+        d2 = session.scalars(
+            select(WeiboAutoPublishDispatch).where(
+                WeiboAutoPublishDispatch.user_id == user_id,
+                WeiboAutoPublishDispatch.prefix == "002",
+            )
+        ).one()
+        assert _utc(d2.scheduled_at) == (
+            ten_fifteen + timedelta(minutes=10)
+        ).astimezone(timezone.utc)
+
+
+def test_scan_non_image_folder_and_membership_rejection(client, monkeypatch):
+    from app.services.weibo_auto_publish import (
+        scan_user_auto_publish,
+        update_config,
+    )
+
+    shanghai = ZoneInfo("Asia/Shanghai")
+    nine_am = datetime(2026, 12, 30, 9, 0, tzinfo=shanghai)
+
+    # 1. Free / expired user is rejected cleanly
+    free_uid = register(client, email="auto-free@example.com", plan="free")
+    with client.app.state.session_factory() as session:
+        free_summary = scan_user_auto_publish(
+            session, None, free_uid, nine_am, force=True
+        )
+        assert free_summary.enqueued == 0
+        assert free_summary.error is not None
+
+    # 2. Folder containing only non-image files is skipped as skipped_no_images
+    paid_uid = register(client, email="auto-nonimg@example.com", plan="paid")
+    tree = {
+        "/漫剧图": [DirEntry(name="001", path="/漫剧图/001", is_dir=True)],
+        "/漫剧图/001": [
+            DirEntry(name="readme.txt", path="/漫剧图/001/readme.txt", is_dir=False)
+        ],
+    }
+    install_fake_pan(monkeypatch, tree, {})
+
+    with client.app.state.session_factory() as session:
+        add_weibo_account(session, paid_uid, "wb-nonimg", "微博无图")
+        pan_id = add_pan_account(session, paid_uid, "baidu")
+        seed_image_source(session, paid_uid, pan_id, "/漫剧图")
+        update_config(
+            session,
+            paid_uid,
+            enabled=True,
+            account_mode="all",
+            weibo_account_ids=[],
+            auto_comment=True,
+            auto_tieba=False,
+            now=nine_am,
+        )
+        session.add(
+            LibraryItem(
+                user_id=paid_uid,
+                prefix="001",
+                name="只有文本",
+                finished=False,
+                latest_episode=1,
+                created_at=nine_am.astimezone(timezone.utc),
+                updated_at=nine_am.astimezone(timezone.utc),
+            )
+        )
+        session.commit()
+
+        summary = scan_user_auto_publish(session, None, paid_uid, nine_am)
+        assert summary.scanned_today == 1
+        assert summary.skipped_no_images == 1
+        assert summary.enqueued == 0
+        assert (
+            session.scalars(
+                select(WeiboAutoPublishDispatch).where(
+                    WeiboAutoPublishDispatch.user_id == paid_uid
+                )
+            ).all()
+            == []
+        )
+
+
+def test_update_config_tieba_account_validation(client):
+    from app.models import TiebaAccount
+    from app.services.weibo_auto_publish import update_config
+    from tests.test_weibo_manju import add_tieba_account
+
+    user_id = register(client, email="auto-tb-val@example.com", plan="paid")
+    shanghai = ZoneInfo("Asia/Shanghai")
+    nine_am = datetime(2026, 12, 30, 9, 0, tzinfo=shanghai)
+
+    with client.app.state.session_factory() as session:
+        pan_id = add_pan_account(session, user_id, "baidu")
+        seed_image_source(session, user_id, pan_id, "/漫剧图")
+
+        # auto_tieba=True with no bound Tieba account
+        with pytest.raises(WeiboServiceError):
+            update_config(
+                session,
+                user_id,
+                enabled=True,
+                account_mode="all",
+                weibo_account_ids=[],
+                auto_comment=True,
+                auto_tieba=True,
+                tieba_account_id=None,
+                now=nine_am,
+            )
+
+        # auto_tieba=True with missing tieba_account_id
+        with pytest.raises(WeiboServiceError):
+            update_config(
+                session,
+                user_id,
+                enabled=True,
+                account_mode="all",
+                weibo_account_ids=[],
+                auto_comment=True,
+                auto_tieba=True,
+                tieba_account_id=99999,
+                now=nine_am,
+            )
+
+        # auto_tieba=True with expired tieba_account_id
+        tb_id = add_tieba_account(session, user_id, "tb-exp", "失效贴吧")
+        tb_row = session.get(TiebaAccount, tb_id)
+        assert tb_row is not None
+        tb_row.status = "expired"
+        session.commit()
+
+        with pytest.raises(WeiboServiceError):
+            update_config(
+                session,
+                user_id,
+                enabled=True,
+                account_mode="all",
+                weibo_account_ids=[],
+                auto_comment=True,
+                auto_tieba=True,
+                tieba_account_id=tb_id,
+                now=nine_am,
+            )
+
+
+def test_enqueue_auto_publish_scans_multi_user_and_isolation(client, monkeypatch):
+    from app.services import weibo_auto_publish as auto_svc
+
+    shanghai = ZoneInfo("Asia/Shanghai")
+    nine_am = datetime(2026, 12, 30, 9, 0, tzinfo=shanghai)
+    nine_am_utc = nine_am.astimezone(timezone.utc)
+
+    u_enabled = register(client, email="auto-u1@example.com", plan="paid")
+    u_disabled = register(client, email="auto-u2@example.com", plan="paid")
+    u_failing = register(client, email="auto-u3@example.com", plan="paid")
+
+    tree = {
+        "/漫剧图": [DirEntry(name="001", path="/漫剧图/001", is_dir=True)],
+        "/漫剧图/001": [
+            DirEntry(name="1.jpg", path="/漫剧图/001/1.jpg", is_dir=False)
+        ],
+    }
+    install_fake_pan(monkeypatch, tree, {})
+
+    with client.app.state.session_factory() as session:
+        for uid, enabled in (
+            (u_enabled, True),
+            (u_disabled, False),
+            (u_failing, True),
+        ):
+            add_weibo_account(session, uid, f"wb-{uid}", f"微博{uid}")
+            pan_id = add_pan_account(session, uid, "baidu")
+            seed_image_source(session, uid, pan_id, "/漫剧图")
+            auto_svc.update_config(
+                session,
+                uid,
+                enabled=enabled,
+                account_mode="all",
+                weibo_account_ids=[],
+                auto_comment=True,
+                auto_tieba=False,
+                now=nine_am,
+            )
+            session.add(
+                LibraryItem(
+                    user_id=uid,
+                    prefix="001",
+                    name=f"剧{uid}",
+                    finished=False,
+                    latest_episode=1,
+                    created_at=nine_am_utc,
+                    updated_at=nine_am_utc,
+                )
+            )
+        session.commit()
+
+        real_scan = auto_svc.scan_user_auto_publish
+        scanned_users: list[int] = []
+
+        def wrapped_scan(sess, http_client, uid, now, *, force=False):
+            scanned_users.append(uid)
+            if uid == u_failing:
+                raise RuntimeError("boom")
+            return real_scan(sess, http_client, uid, now, force=force)
+
+        monkeypatch.setattr(auto_svc, "scan_user_auto_publish", wrapped_scan)
+
+        total = auto_svc.enqueue_auto_publish_scans(session, None, nine_am)
+        session.commit()
+
+        assert total == 1
+        assert scanned_users == [u_enabled, u_failing]
+        assert u_disabled not in scanned_users

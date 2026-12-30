@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.crud.accounts import get_for_user
@@ -112,8 +112,8 @@ def build_auto_publish_title(item: LibraryItem) -> str:
 
 def build_dedup_key(day_key: str, item: LibraryItem) -> str:
     """Build per-day deduplication key from day, episode, and finished state."""
-    episode_part = "" if item.latest_episode is None else str(item.latest_episode)
-    finished_part = 1 if item.finished else 0
+    episode_part = str(item.latest_episode) if item.latest_episode is not None else "none"
+    finished_part = "1" if item.finished else "0"
     return f"{day_key}:{episode_part}:{finished_part}"
 
 
@@ -500,10 +500,13 @@ def scan_user_auto_publish(
         )
     )
     tail_scheduled = session.scalar(
-        select(func.max(WeiboAutoPublishDispatch.scheduled_at)).where(
+        select(WeiboAutoPublishDispatch.scheduled_at)
+        .where(
             WeiboAutoPublishDispatch.user_id == user_id,
-            WeiboAutoPublishDispatch.status.in_(ACTIVE_DEDUP_STATUSES),
+            WeiboAutoPublishDispatch.status == "pending",
         )
+        .order_by(WeiboAutoPublishDispatch.scheduled_at.desc())
+        .limit(1)
     )
     if tail_scheduled is not None:
         first_slot = max(moment, _aware(tail_scheduled) + post_gap)
