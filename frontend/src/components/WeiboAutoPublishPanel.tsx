@@ -42,6 +42,8 @@ function formatShanghaiTime(value: string | null) {
   return shanghaiTimeFormatter.format(date);
 }
 
+const SCAN_INTERVAL_PRESETS = [15, 30, 60, 120] as const;
+
 const DISPATCH_STATUS_META: Record<string, { label: string; badgeClass: string }> = {
   pending: { label: "待发送", badgeClass: "border-amber-200 bg-amber-50 text-amber-700" },
   running: { label: "派发中", badgeClass: "border-sky-200 bg-sky-50 text-sky-700" },
@@ -86,6 +88,7 @@ export default function WeiboAutoPublishPanel({
   const [autoTieba, setAutoTieba] = useState(false);
   const [tiebaAccountId, setTiebaAccountId] = useState<number | null>(null);
   const [tiebaForum, setTiebaForum] = useState("");
+  const [scanIntervalMinutes, setScanIntervalMinutes] = useState(30);
 
   const [tiebaForums, setTiebaForums] = useState<{ name: string; fid: string }[]>([]);
   const [tiebaForumsLoading, setTiebaForumsLoading] = useState(false);
@@ -119,6 +122,7 @@ export default function WeiboAutoPublishPanel({
     setAutoTieba(cfg.auto_tieba);
     setTiebaAccountId(cfg.tieba_account_id);
     setTiebaForum(cfg.tieba_forum || "");
+    setScanIntervalMinutes(cfg.scan_interval_minutes || 30);
   }, []);
 
   const loadState = useCallback(
@@ -237,6 +241,7 @@ export default function WeiboAutoPublishPanel({
     }
     if (autoComment !== savedConfig.auto_comment) return true;
     if (autoTieba !== savedConfig.auto_tieba) return true;
+    if (scanIntervalMinutes !== savedConfig.scan_interval_minutes) return true;
     if (autoTieba) {
       if ((tiebaAccountId ?? null) !== (savedConfig.tieba_account_id ?? null)) return true;
       if (tiebaForum.trim() !== (savedConfig.tieba_forum || "").trim()) return true;
@@ -249,6 +254,7 @@ export default function WeiboAutoPublishPanel({
     selectedValidWeiboIds,
     autoComment,
     autoTieba,
+    scanIntervalMinutes,
     tiebaAccountId,
     tiebaForum,
   ]);
@@ -289,6 +295,14 @@ export default function WeiboAutoPublishPanel({
       onError(tiebaForumsLoading ? "正在加载关注贴吧，请稍候再保存" : "请选择目标贴吧后再保存");
       return;
     }
+    if (
+      !Number.isInteger(scanIntervalMinutes) ||
+      scanIntervalMinutes < 5 ||
+      scanIntervalMinutes > 1440
+    ) {
+      onError("扫描间隔需在 5 到 1440 分钟之间");
+      return;
+    }
 
     setSaving(true);
     const seq = ++stateSeqRef.current;
@@ -301,6 +315,7 @@ export default function WeiboAutoPublishPanel({
         auto_tieba: autoTieba,
         tieba_account_id: autoTieba ? tiebaAccountId : null,
         tieba_forum: autoTieba ? tiebaForum.trim() : "",
+        scan_interval_minutes: scanIntervalMinutes,
       });
       if (!mountedRef.current || seq !== stateSeqRef.current) return;
       setSavedConfig(state.config);
@@ -398,7 +413,8 @@ export default function WeiboAutoPublishPanel({
           <div>
             <h2 className="text-sm font-semibold text-ink">定时自动发布配置</h2>
             <p className="mt-1 text-xs leading-5 text-ink/60">
-              每小时检查资源库今日更新；有多个资源时首个立即发送、其余间隔 10 分钟发送；无对应编号配图目录自动跳过，待配齐后下小时再发；同日同集数不重复发。
+              每 {scanIntervalMinutes} 分钟检查资源库今日更新；有多个资源时首个立即发送、其余间隔{" "}
+              {savedConfig?.post_interval_minutes ?? 10} 分钟发送；无对应编号配图目录自动跳过，待配齐后下次检查再发；同日同集数不重复发。
             </p>
             <p className="mt-1 text-xs text-ink/55">
               配图目录与文案提示词请在
@@ -444,7 +460,9 @@ export default function WeiboAutoPublishPanel({
               <div>
                 <p className="text-sm font-semibold text-ink">自动发布总开关</p>
                 <p className="mt-0.5 text-xs text-ink/55">
-                  {enabled ? "已开启：将按小时自动扫描并按间隔队列发布" : "已关闭：不会自动扫描或派发任务"}
+                  {enabled
+                    ? `已开启：将每 ${scanIntervalMinutes} 分钟自动扫描并按间隔队列发布`
+                    : "已关闭：不会自动扫描或派发任务"}
                 </p>
               </div>
               <label className="inline-flex cursor-pointer items-center gap-2 text-sm font-medium text-ink">
@@ -456,6 +474,55 @@ export default function WeiboAutoPublishPanel({
                 />
                 <span>{enabled ? "已开启" : "开启自动发布"}</span>
               </label>
+            </div>
+
+            {/* 扫描频率 */}
+            <div className="space-y-2.5 rounded-xl border border-line/80 bg-[#fafbfc] p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <p className="text-sm font-semibold text-ink">资源库扫描间隔</p>
+                  <p className="mt-0.5 text-xs text-ink/55">
+                    设置后台检查「今日更新」资源的频率（5～1440 分钟，多条资源发送固定间隔{" "}
+                    {savedConfig.post_interval_minutes} 分钟）
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {SCAN_INTERVAL_PRESETS.map((minutes) => {
+                  const active = scanIntervalMinutes === minutes;
+                  return (
+                    <button
+                      key={`scan-preset-${minutes}`}
+                      type="button"
+                      onClick={() => setScanIntervalMinutes(minutes)}
+                      className={`rounded-full px-3 py-1 text-xs font-medium transition ${
+                        active
+                          ? "bg-primary text-white"
+                          : "border border-line bg-white text-ink/70 hover:border-primary/60"
+                      }`}
+                    >
+                      {minutes} 分钟
+                    </button>
+                  );
+                })}
+                <label className="ml-1 inline-flex items-center gap-1.5 text-xs text-ink/70">
+                  <span>自定义</span>
+                  <input
+                    type="number"
+                    aria-label="扫描间隔分钟数"
+                    min={5}
+                    max={1440}
+                    step={1}
+                    value={Number.isFinite(scanIntervalMinutes) ? scanIntervalMinutes : ""}
+                    onChange={(event) => {
+                      const next = Number.parseInt(event.target.value, 10);
+                      setScanIntervalMinutes(Number.isFinite(next) ? next : 0);
+                    }}
+                    className="h-8 w-20 rounded-lg border border-line bg-white px-2 text-center text-xs tabular-nums text-ink outline-none focus:border-primary"
+                  />
+                  <span>分钟</span>
+                </label>
+              </div>
             </div>
 
             {/* 微博发布账号模式 */}

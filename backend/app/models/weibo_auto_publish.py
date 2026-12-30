@@ -31,7 +31,7 @@ class WeiboAutoPublishConfig(Base):
     auto_tieba: Mapped[bool] = mapped_column(Boolean, default=False)
     tieba_account_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     tieba_forum: Mapped[str] = mapped_column(String(256), default="")
-    scan_interval_minutes: Mapped[int] = mapped_column(Integer, default=60)
+    scan_interval_minutes: Mapped[int] = mapped_column(Integer, default=30)
     post_interval_minutes: Mapped[int] = mapped_column(Integer, default=10)
     last_scanned_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True

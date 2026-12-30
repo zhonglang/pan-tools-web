@@ -14,6 +14,7 @@ class WeiboAutoPublishConfigIn(BaseModel):
     auto_tieba: bool = False
     tieba_account_id: Annotated[int, Field(strict=True, ge=1)] | None = None
     tieba_forum: str = Field(default="", max_length=256)
+    scan_interval_minutes: Annotated[int, Field(strict=True, ge=5, le=1440)] = 30
 
 
 class WeiboAutoPublishConfigOut(BaseModel):

@@ -35,7 +35,7 @@ def test_auto_publish_models_exist():
         auto_tieba=False,
         tieba_account_id=None,
         tieba_forum="",
-        scan_interval_minutes=60,
+        scan_interval_minutes=30,
         post_interval_minutes=10,
         created_at=now,
         updated_at=now,
@@ -82,7 +82,7 @@ def test_auto_publish_models_round_trip():
         assert saved_cfg.auto_tieba is False
         assert saved_cfg.tieba_account_id is None
         assert saved_cfg.tieba_forum == ""
-        assert saved_cfg.scan_interval_minutes == 60
+        assert saved_cfg.scan_interval_minutes == 30
         assert saved_cfg.post_interval_minutes == 10
         assert saved_cfg.created_at is not None
         assert saved_cfg.updated_at is not None
@@ -312,13 +312,13 @@ def test_scan_stagger_ten_minutes_and_skip_missing_images(client, monkeypatch):
             _utc(row.scheduled_at) for row in dispatches
         ] == [nine_am_utc + timedelta(minutes=10 * i) for i in range(10)]
 
-        # < 60 minutes: skipped by scan interval
-        nine_thirty = nine_am + timedelta(minutes=30)
-        assert enqueue_auto_publish_scans(session, None, nine_thirty) == 0
+        # < 30 minutes: skipped by scan interval
+        nine_fifteen = nine_am + timedelta(minutes=15)
+        assert enqueue_auto_publish_scans(session, None, nine_fifteen) == 0
 
-        # >= 60 minutes: 011 gets images, 001 updates to ep 12, 012 is newly added
-        ten_am = nine_am + timedelta(minutes=60)
-        ten_am_utc = ten_am.astimezone(timezone.utc)
+        # >= 30 minutes: 011 gets images, 001 updates to ep 12, 012 is newly added
+        nine_thirty = nine_am + timedelta(minutes=30)
+        ten_am_utc = nine_thirty.astimezone(timezone.utc)
 
         adapter.tree["/漫剧图"].extend(
             [
@@ -356,7 +356,7 @@ def test_scan_stagger_ten_minutes_and_skip_missing_images(client, monkeypatch):
         )
         session.commit()
 
-        assert enqueue_auto_publish_scans(session, None, ten_am) == 3
+        assert enqueue_auto_publish_scans(session, None, nine_thirty) == 3
         session.commit()
 
         all_dispatches = list(
@@ -374,7 +374,7 @@ def test_scan_stagger_ten_minutes_and_skip_missing_images(client, monkeypatch):
         ] == [nine_am_utc + timedelta(minutes=100 + 10 * i) for i in range(3)]
 
         # 002..010 (and 001 ep12, 011, 012) are deduped on forced rescan
-        rescan = scan_user_auto_publish(session, None, user_id, ten_am, force=True)
+        rescan = scan_user_auto_publish(session, None, user_id, nine_thirty, force=True)
         assert rescan.enqueued == 0
         assert rescan.skipped_dedup == 12
 
@@ -2191,4 +2191,97 @@ def test_atomic_claim_and_active_dispatch_unique_index(client):
             raise AssertionError("Expected IntegrityError for duplicate active dispatch")
         except IntegrityError:
             session.rollback()
+
+
+def test_custom_scan_interval_api_and_worker(client, monkeypatch):
+    from app.services.weibo_auto_publish import enqueue_auto_publish_scans
+
+    user_id = register(client, email="custom-interval@example.com")
+    base_time = datetime(2026, 12, 30, 9, 0, tzinfo=ZoneInfo("Asia/Shanghai")).astimezone(
+        timezone.utc
+    )
+    tree = {
+        "/漫剧图": [DirEntry(name="001", path="/漫剧图/001", is_dir=True)],
+        "/漫剧图/001": [DirEntry(name="a.jpg", path="/漫剧图/001/a.jpg", is_dir=False)],
+    }
+    install_fake_pan(monkeypatch, tree, {"/漫剧图/001/a.jpg": b"img"})
+
+    with client.app.state.session_factory() as session:
+        wb_id = add_weibo_account(session, user_id, "wb-ci", "微间隔")
+        pan_id = add_pan_account(session, user_id)
+        seed_image_source(session, user_id, pan_id)
+        session.add(
+            LibraryItem(
+                user_id=user_id,
+                prefix="001",
+                name="测试剧A#1",
+                finished=False,
+                latest_episode=1,
+                previous_episode=None,
+                created_at=base_time,
+                updated_at=base_time,
+            )
+        )
+        session.commit()
+
+    # Invalid intervals rejected with 422
+    for bad_interval in (4, 1441, True):
+        bad = client.put(
+            "/api/weibo/manju/auto-publish",
+            json={
+                "enabled": True,
+                "account_mode": "selected",
+                "weibo_account_ids": [wb_id],
+                "auto_comment": True,
+                "auto_tieba": False,
+                "scan_interval_minutes": bad_interval,
+            },
+        )
+        assert bad.status_code == 422
+
+    # Save custom 45-minute interval (and test switching to 30m)
+    saved = client.put(
+        "/api/weibo/manju/auto-publish",
+        json={
+            "enabled": True,
+            "account_mode": "selected",
+            "weibo_account_ids": [wb_id],
+            "auto_comment": True,
+            "auto_tieba": False,
+            "scan_interval_minutes": 45,
+        },
+    )
+    assert saved.status_code == 200
+    assert saved.json()["config"]["scan_interval_minutes"] == 45
+
+    with client.app.state.session_factory() as session:
+        assert enqueue_auto_publish_scans(session, None, base_time) == 1
+        session.commit()
+
+        # Add 2nd item; at +30m (< 45m) should NOT scan yet
+        session.add(
+            LibraryItem(
+                user_id=user_id,
+                prefix="002",
+                name="测试剧B#2",
+                finished=False,
+                latest_episode=2,
+                previous_episode=None,
+                created_at=base_time + timedelta(minutes=20),
+                updated_at=base_time + timedelta(minutes=20),
+            )
+        )
+        tree["/漫剧图"].append(DirEntry(name="002", path="/漫剧图/002", is_dir=True))
+        tree["/漫剧图/002"] = [DirEntry(name="a.jpg", path="/漫剧图/002/a.jpg", is_dir=False)]
+        session.commit()
+
+        assert (
+            enqueue_auto_publish_scans(session, None, base_time + timedelta(minutes=30))
+            == 0
+        )
+        assert (
+            enqueue_auto_publish_scans(session, None, base_time + timedelta(minutes=45))
+            == 1
+        )
+        session.commit()
 

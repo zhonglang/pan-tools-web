@@ -928,7 +928,7 @@ export default function WeiboPage({ user }: { user: User }) {
             >
               <div className="text-sm font-semibold">定时自动发布</div>
               <div className={`mt-0.5 text-xs ${publishMode === "schedule" ? "text-white/75" : "text-ink/45"}`}>
-                每小时扫描今日更新 · 多资源间隔 10 分钟
+                定时扫描今日更新 · 多资源间隔 10 分钟
               </div>
             </button>
           </div>

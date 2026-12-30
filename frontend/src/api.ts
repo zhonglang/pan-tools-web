@@ -515,6 +515,7 @@ export const api = {
     auto_tieba: boolean;
     tieba_account_id: number | null;
     tieba_forum: string;
+    scan_interval_minutes: number;
   }) =>
     request<WeiboAutoPublishState>("/api/weibo/manju/auto-publish", {
       method: "PUT",

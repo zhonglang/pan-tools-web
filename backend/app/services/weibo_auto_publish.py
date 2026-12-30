@@ -38,7 +38,9 @@ from app.services.weibo_manju import (
 logger = logging.getLogger(__name__)
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
-DEFAULT_SCAN_INTERVAL_MINUTES = 60
+DEFAULT_SCAN_INTERVAL_MINUTES = 30
+MIN_SCAN_INTERVAL_MINUTES = 5
+MAX_SCAN_INTERVAL_MINUTES = 1440
 DEFAULT_POST_INTERVAL_MINUTES = 10
 ACTIVE_DEDUP_STATUSES = ("pending", "running", "sent")
 
@@ -237,6 +239,7 @@ def update_config(
     auto_tieba: bool,
     tieba_account_id: int | None = None,
     tieba_forum: str = "",
+    scan_interval_minutes: int = DEFAULT_SCAN_INTERVAL_MINUTES,
     now: datetime,
     client=None,
 ) -> WeiboAutoPublishConfig:
@@ -245,6 +248,16 @@ def update_config(
     mode = (account_mode or "").strip()
     if mode not in {"all", "selected"}:
         raise WeiboServiceError("账号模式无效")
+
+    if (
+        isinstance(scan_interval_minutes, bool)
+        or not isinstance(scan_interval_minutes, int)
+        or scan_interval_minutes < MIN_SCAN_INTERVAL_MINUTES
+        or scan_interval_minutes > MAX_SCAN_INTERVAL_MINUTES
+    ):
+        raise WeiboServiceError(
+            f"扫描间隔需在 {MIN_SCAN_INTERVAL_MINUTES} 到 {MAX_SCAN_INTERVAL_MINUTES} 分钟之间"
+        )
 
     selected_ids = _normalize_account_ids(weibo_account_ids)
     if mode == "selected":
@@ -304,6 +317,7 @@ def update_config(
     cfg.auto_tieba = bool(auto_tieba)
     cfg.tieba_account_id = tieba_account_id
     cfg.tieba_forum = resolved_forum
+    cfg.scan_interval_minutes = scan_interval_minutes
     cfg.updated_at = moment
     session.flush()
     return cfg

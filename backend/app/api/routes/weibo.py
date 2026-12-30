@@ -535,6 +535,7 @@ def put_manju_auto_publish(
             auto_tieba=body.auto_tieba,
             tieba_account_id=body.tieba_account_id,
             tieba_forum=body.tieba_forum,
+            scan_interval_minutes=body.scan_interval_minutes,
             now=now,
             client=_pan_client(request),
         )
