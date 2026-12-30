@@ -275,9 +275,27 @@ def list_code_image_entries(
         raise WeiboServiceError("配图根目录不存在") from error
     except LoginRejected as error:
         raise WeiboServiceError("配图网盘登录已失效，请重新登录") from error
+    cleaned = code.strip()
     folder = next(
-        (item for item in children if item.is_dir and item.name == code), None
+        (
+            item
+            for item in children
+            if item.is_dir and item.name.strip() == cleaned
+        ),
+        None,
     )
+    if folder is None and cleaned.isdigit():
+        target_num = int(cleaned)
+        folder = next(
+            (
+                item
+                for item in children
+                if item.is_dir
+                and item.name.strip().isdigit()
+                and int(item.name.strip()) == target_num
+            ),
+            None,
+        )
     if folder is None:
         raise WeiboServiceError("找不到编号对应的图片目录")
     try:

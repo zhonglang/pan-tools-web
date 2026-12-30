@@ -724,7 +724,7 @@ def dispatch_due_auto_publish(session: Session, client, now: datetime) -> bool:
         ):
             row.status = "cancelled"
             row.error = "自动发布已关闭或权限不可用"
-            row.updated_at = datetime.now(timezone.utc)
+            row.updated_at = moment
             session.commit()
             return False
 
@@ -738,7 +738,7 @@ def dispatch_due_auto_publish(session: Session, client, now: datetime) -> bool:
         if not weibo_ids and not config.auto_tieba:
             row.status = "failed"
             row.error = "无可用微博账号"
-            row.updated_at = datetime.now(timezone.utc)
+            row.updated_at = moment
             session.commit()
             return False
 
@@ -759,17 +759,24 @@ def dispatch_due_auto_publish(session: Session, client, now: datetime) -> bool:
         row.job_id = job.id
         row.status = "sent"
         row.error = None
-        row.updated_at = datetime.now(timezone.utc)
+        row.updated_at = moment
         session.commit()
         return True
     except Exception as error:
         session.rollback()
-        failed_row = session.get(WeiboAutoPublishDispatch, dispatch_id)
-        if failed_row is not None:
-            failed_row.status = "failed"
-            failed_row.error = (str(error).strip() or "自动派发失败")[:500]
-            failed_row.updated_at = datetime.now(timezone.utc)
-            session.commit()
+        try:
+            failed_row = session.get(WeiboAutoPublishDispatch, dispatch_id)
+            if failed_row is not None:
+                failed_row.status = "failed"
+                failed_row.error = (str(error).strip() or "自动派发失败")[:500]
+                failed_row.updated_at = moment
+                session.commit()
+        except Exception:
+            session.rollback()
+            logger.exception(
+                "weibo_auto_publish dispatch cleanup failed dispatch_id=%s",
+                dispatch_id,
+            )
         logger.exception(
             "weibo_auto_publish dispatch failed dispatch_id=%s", dispatch_id
         )

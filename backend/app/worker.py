@@ -34,13 +34,18 @@ def run_once(session_factory, client: httpx.Client) -> bool:
         enqueue_tieba_daily(session, now)
         enqueue_auto_publish_scans(session, client, now)
         session.commit()
-        dispatch_due_auto_publish(session, client, now)
         job = session.scalar(
             select(Job)
             .where(Job.type.in_(JOB_TYPES), Job.status == "running")
             .order_by(Job.id)
         )
         if job is None:
+            job = session.scalar(
+                select(Job)
+                .where(Job.type.in_(JOB_TYPES), Job.status == "pending")
+                .order_by(Job.id)
+            )
+        if job is None and dispatch_due_auto_publish(session, client, now):
             job = session.scalar(
                 select(Job)
                 .where(Job.type.in_(JOB_TYPES), Job.status == "pending")

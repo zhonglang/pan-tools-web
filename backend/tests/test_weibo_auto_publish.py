@@ -1498,3 +1498,337 @@ def test_disable_cancels_pending_and_reclaim_stale_running(client):
 
         listed = list_dispatches(session, user_id, limit=3)
         assert [row.prefix for row in listed] == ["002", "003", "001"]
+
+
+def test_worker_prioritizes_existing_pending_job_before_dispatching(client, monkeypatch):
+    import json
+
+    from app.models import Job, JobItem
+    from app.services.weibo import create_post_job
+    from app.services.weibo_auto_publish import update_config
+    from app.worker import run_once
+    from tests.test_weibo_manju import _enable_doubao
+
+    get_settings = _enable_doubao(monkeypatch)
+    try:
+        shanghai = ZoneInfo("Asia/Shanghai")
+        nine_am = datetime(2026, 12, 30, 9, 0, tzinfo=shanghai)
+        nine_am_utc = nine_am.astimezone(timezone.utc)
+
+        user_id = register(client, email="auto-prio@example.com", plan="paid")
+        tree = {
+            "/漫剧图": [DirEntry(name="001", path="/漫剧图/001", is_dir=True)],
+            "/漫剧图/001": [
+                DirEntry(name="1.jpg", path="/漫剧图/001/1.jpg", is_dir=False)
+            ],
+        }
+        install_fake_pan(monkeypatch, tree, {"/漫剧图/001/1.jpg": b"pic-001"})
+
+        chat_calls = {"count": 0}
+
+        def fake_chat(*args, **kwargs):
+            chat_calls["count"] += 1
+            return json.dumps(
+                {
+                    "weibo": ["自动发布文案"],
+                    "tieba": {"title": "t", "body": "b"},
+                },
+                ensure_ascii=False,
+            )
+
+        monkeypatch.setattr("app.adapters.doubao.chat", fake_chat)
+
+        published_texts: list[str] = []
+        monkeypatch.setattr(
+            "app.services.weibo.publish_status",
+            lambda client_obj, cookie, text, images: (
+                published_texts.append(text),
+                {"idstr": f"wb-{len(published_texts)}", "id": len(published_texts)},
+            )[1],
+        )
+
+        with client.app.state.session_factory() as session:
+            wb_id = add_weibo_account(session, user_id, "wb-prio", "微博优先")
+            pan_id = add_pan_account(session, user_id, "baidu")
+            seed_image_source(session, user_id, pan_id, "/漫剧图")
+            update_config(
+                session,
+                user_id,
+                enabled=True,
+                account_mode="all",
+                weibo_account_ids=[],
+                auto_comment=False,
+                auto_tieba=False,
+                now=nine_am,
+            )
+            session.add(
+                LibraryItem(
+                    user_id=user_id,
+                    prefix="001",
+                    name="剧一",
+                    latest_episode=1,
+                    created_at=nine_am_utc,
+                    updated_at=nine_am_utc,
+                )
+            )
+            existing_job = create_post_job(
+                session,
+                user_id,
+                [wb_id],
+                "已有待执行微博",
+                [],
+                nine_am_utc,
+            )
+            existing_job_id = existing_job.id
+            session.commit()
+
+        monkeypatch.setattr("app.worker.now_utc", lambda: nine_am_utc)
+
+        # First run_once: scans (enqueues 001), executes existing pending job WITHOUT dispatching 001
+        assert run_once(client.app.state.session_factory, None) is True
+        assert chat_calls["count"] == 0
+        assert published_texts == ["已有待执行微博"]
+
+        with client.app.state.session_factory() as session:
+            existing = session.get(Job, existing_job_id)
+            assert existing is not None
+            assert existing.status == "succeeded"
+
+            dispatch = session.scalars(
+                select(WeiboAutoPublishDispatch).where(
+                    WeiboAutoPublishDispatch.user_id == user_id
+                )
+            ).one()
+            assert dispatch.status == "pending"
+            assert dispatch.job_id is None
+
+        # Second run_once: no pending Job left, so dispatches 001 and executes its Job
+        assert run_once(client.app.state.session_factory, None) is True
+        assert chat_calls["count"] == 1
+        assert published_texts == ["已有待执行微博", "自动发布文案"]
+
+        with client.app.state.session_factory() as session:
+            dispatch = session.scalars(
+                select(WeiboAutoPublishDispatch).where(
+                    WeiboAutoPublishDispatch.user_id == user_id
+                )
+            ).one()
+            assert dispatch.status == "sent"
+            assert dispatch.job_id is not None
+            assert dispatch.job_id != existing_job_id
+
+            new_job = session.get(Job, dispatch.job_id)
+            assert new_job is not None
+            assert new_job.status == "succeeded"
+            items = list(
+                session.scalars(
+                    select(JobItem).where(JobItem.job_id == new_job.id)
+                ).all()
+            )
+            assert len(items) == 1
+            assert items[0].status == "succeeded"
+    finally:
+        get_settings.cache_clear()
+
+
+def test_dispatch_due_auto_publish_cancels_on_disabled_or_unpaid_and_fails_on_no_targets(
+    client,
+):
+    from app.models import WeiboAccount
+    from app.services.weibo_auto_publish import (
+        dispatch_due_auto_publish,
+        update_config,
+    )
+
+    shanghai = ZoneInfo("Asia/Shanghai")
+    nine_am = datetime(2026, 12, 30, 9, 0, tzinfo=shanghai)
+    nine_am_utc = nine_am.astimezone(timezone.utc)
+
+    # 1. Disabled config -> cancelled
+    u_disabled = register(client, email="auto-disp-dis@example.com", plan="paid")
+    # 2. Unpaid user -> cancelled
+    u_unpaid = register(client, email="auto-disp-unpaid@example.com", plan="paid")
+    # 3. No valid Weibo/Tieba target -> failed
+    u_notarget = register(client, email="auto-disp-notgt@example.com", plan="paid")
+
+    with client.app.state.session_factory() as session:
+        for uid in (u_disabled, u_unpaid, u_notarget):
+            wb_id = add_weibo_account(session, uid, f"wb-d-{uid}", f"微博{uid}")
+            pan_id = add_pan_account(session, uid, "baidu")
+            seed_image_source(session, uid, pan_id, "/漫剧图")
+            update_config(
+                session,
+                uid,
+                enabled=True,
+                account_mode="all",
+                weibo_account_ids=[],
+                auto_comment=True,
+                auto_tieba=False,
+                now=nine_am,
+            )
+            if uid == u_notarget:
+                acc = session.get(WeiboAccount, wb_id)
+                assert acc is not None
+                acc.status = "expired"
+
+        # Disable u_disabled directly on config row so pending dispatch can be tested
+        cfg_dis = session.scalars(
+            select(WeiboAutoPublishConfig).where(
+                WeiboAutoPublishConfig.user_id == u_disabled
+            )
+        ).one()
+        cfg_dis.enabled = False
+
+        # Downgrade u_unpaid to free
+        user_unpaid = session.get(User, u_unpaid)
+        assert user_unpaid is not None
+        user_unpaid.plan = "free"
+        user_unpaid.plan_expires_at = None
+
+        d_dis = WeiboAutoPublishDispatch(
+            user_id=u_disabled,
+            prefix="001",
+            publish_date="2026-12-30",
+            dedup_key="2026-12-30:1:0",
+            title_snapshot="禁用剧",
+            status="pending",
+            scheduled_at=nine_am_utc,
+        )
+        d_unpaid = WeiboAutoPublishDispatch(
+            user_id=u_unpaid,
+            prefix="002",
+            publish_date="2026-12-30",
+            dedup_key="2026-12-30:2:0",
+            title_snapshot="过期剧",
+            status="pending",
+            scheduled_at=nine_am_utc + timedelta(minutes=1),
+        )
+        d_notarget = WeiboAutoPublishDispatch(
+            user_id=u_notarget,
+            prefix="003",
+            publish_date="2026-12-30",
+            dedup_key="2026-12-30:3:0",
+            title_snapshot="无账号剧",
+            status="pending",
+            scheduled_at=nine_am_utc + timedelta(minutes=2),
+        )
+        session.add_all([d_dis, d_unpaid, d_notarget])
+        session.commit()
+
+        assert dispatch_due_auto_publish(session, None, nine_am + timedelta(minutes=5)) is False
+        assert dispatch_due_auto_publish(session, None, nine_am + timedelta(minutes=5)) is False
+        assert dispatch_due_auto_publish(session, None, nine_am + timedelta(minutes=5)) is False
+
+        session.refresh(d_dis)
+        session.refresh(d_unpaid)
+        session.refresh(d_notarget)
+
+        assert d_dis.status == "cancelled"
+        assert d_dis.error == "自动发布已关闭或权限不可用"
+        assert _utc(d_dis.updated_at) == (nine_am + timedelta(minutes=5)).astimezone(
+            timezone.utc
+        )
+
+        assert d_unpaid.status == "cancelled"
+        assert d_unpaid.error == "自动发布已关闭或权限不可用"
+
+        assert d_notarget.status == "failed"
+        assert d_notarget.error == "无可用微博账号"
+        assert _utc(d_notarget.updated_at) == (
+            nine_am + timedelta(minutes=5)
+        ).astimezone(timezone.utc)
+
+
+def test_scan_and_dispatch_numeric_equivalent_folder(client, monkeypatch):
+    import json
+
+    from app.models import Job
+    from app.services.weibo_auto_publish import update_config
+    from app.worker import run_once
+    from tests.test_weibo_manju import _enable_doubao
+
+    get_settings = _enable_doubao(monkeypatch)
+    try:
+        shanghai = ZoneInfo("Asia/Shanghai")
+        nine_am = datetime(2026, 12, 30, 9, 0, tzinfo=shanghai)
+        nine_am_utc = nine_am.astimezone(timezone.utc)
+
+        user_id = register(client, email="auto-num-eq@example.com", plan="paid")
+        tree = {
+            "/漫剧图": [DirEntry(name="9", path="/漫剧图/9", is_dir=True)],
+            "/漫剧图/9": [
+                DirEntry(name="cover.jpg", path="/漫剧图/9/cover.jpg", is_dir=False)
+            ],
+        }
+        install_fake_pan(monkeypatch, tree, {"/漫剧图/9/cover.jpg": b"num-9-pic"})
+
+        monkeypatch.setattr(
+            "app.adapters.doubao.chat",
+            lambda *args, **kwargs: json.dumps(
+                {
+                    "weibo": ["数字等价目录文案"],
+                    "tieba": {"title": "t", "body": "b"},
+                },
+                ensure_ascii=False,
+            ),
+        )
+        published_posts: list[tuple[str, int]] = []
+        monkeypatch.setattr(
+            "app.services.weibo.publish_status",
+            lambda client_obj, cookie, text, images: (
+                published_posts.append((text, len(images))),
+                {"idstr": "wb-9", "id": 9, "text": text},
+            )[1],
+        )
+        monkeypatch.setattr(
+            "app.services.weibo.create_comment",
+            lambda client_obj, cookie, mid, content: {"idstr": "c-9", "id": "c-9"},
+        )
+
+        with client.app.state.session_factory() as session:
+            add_weibo_account(session, user_id, "wb-num9", "微博九")
+            pan_id = add_pan_account(session, user_id, "baidu")
+            seed_image_source(session, user_id, pan_id, "/漫剧图")
+            update_config(
+                session,
+                user_id,
+                enabled=True,
+                account_mode="all",
+                weibo_account_ids=[],
+                auto_comment=True,
+                auto_tieba=False,
+                now=nine_am,
+            )
+            session.add(
+                LibraryItem(
+                    user_id=user_id,
+                    prefix="009",
+                    name="九号漫剧",
+                    baidu_url="https://pan.baidu.com/s/num009",
+                    latest_episode=9,
+                    created_at=nine_am_utc,
+                    updated_at=nine_am_utc,
+                )
+            )
+            session.commit()
+
+        monkeypatch.setattr("app.worker.now_utc", lambda: nine_am_utc)
+        assert run_once(client.app.state.session_factory, None) is True
+
+        with client.app.state.session_factory() as session:
+            dispatch = session.scalars(
+                select(WeiboAutoPublishDispatch).where(
+                    WeiboAutoPublishDispatch.user_id == user_id
+                )
+            ).one()
+            assert dispatch.prefix == "009"
+            assert dispatch.status == "sent"
+            assert dispatch.job_id is not None
+
+            job = session.get(Job, dispatch.job_id)
+            assert job is not None
+            assert job.status == "succeeded"
+
+        assert published_posts == [("数字等价目录文案", 1)]
+    finally:
+        get_settings.cache_clear()
