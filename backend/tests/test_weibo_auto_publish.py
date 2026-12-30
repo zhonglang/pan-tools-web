@@ -2042,3 +2042,153 @@ def test_auto_publish_api_lifecycle(client, monkeypatch):
         f"/api/weibo/manju/auto-publish/dispatches/{dispatch_id}/cancel"
     )
     assert already_cancelled_res.status_code == 422
+
+
+def test_worker_does_not_steal_active_running_job(client, monkeypatch):
+    import json
+    from app.models import Job, JobItem
+    from app.worker import run_once
+
+    user_id = register(client, email="no-steal-running@example.com")
+    now = datetime(2026, 12, 30, 19, 0, tzinfo=ZoneInfo("Asia/Shanghai")).astimezone(
+        timezone.utc
+    )
+    posted: list[str] = []
+    monkeypatch.setattr(
+        "app.services.weibo.publish_status",
+        lambda c, cookie, text, images: (
+            posted.append(text),
+            {"idstr": "wb-1", "text": text},
+        )[1],
+    )
+
+    with client.app.state.session_factory() as session:
+        wb_id = add_weibo_account(session, user_id, "wb-ns", "微不抢")
+        job = Job(
+            user_id=user_id,
+            account_id=None,
+            type="weibo_post",
+            status="running",
+            directory="",
+            directory_label="其他worker正在执行中",
+            created_at=now - timedelta(seconds=30),
+            updated_at=now - timedelta(seconds=10),
+        )
+        session.add(job)
+        session.flush()
+        session.add(
+            JobItem(
+                job_id=job.id,
+                status="pending",
+                input_text=json.dumps(
+                    {"weibo_account_id": wb_id, "text": "不应被第二个worker抢跑"}
+                ),
+                created_at=now - timedelta(seconds=30),
+                updated_at=now - timedelta(seconds=10),
+            )
+        )
+        session.commit()
+        job_id = job.id
+
+    # 仅过 10 秒：另一个 worker 正在运行此 Job，当前 worker 不得抢跑
+    monkeypatch.setattr("app.worker.now_utc", lambda: now)
+    assert run_once(client.app.state.session_factory, None) is False
+    assert posted == []
+
+    # 超过 15 分钟卡死阈值：reclaim_stale 回收为 pending 后才可接管执行
+    monkeypatch.setattr("app.worker.now_utc", lambda: now + timedelta(minutes=16))
+    assert run_once(client.app.state.session_factory, None) is True
+    assert posted == ["不应被第二个worker抢跑"]
+    with client.app.state.session_factory() as session:
+        reclaimed_job = session.get(Job, job_id)
+        assert reclaimed_job is not None
+        assert reclaimed_job.status == "succeeded"
+
+
+def test_atomic_claim_and_active_dispatch_unique_index(client):
+    from app.models import Job
+    from app.worker import _claim_next_pending_job
+
+    user_id = register(client, email="atomic-claim@example.com")
+    now = datetime(2026, 12, 30, 19, 10, tzinfo=ZoneInfo("Asia/Shanghai")).astimezone(
+        timezone.utc
+    )
+
+    with client.app.state.session_factory() as session:
+        job = Job(
+            user_id=user_id,
+            account_id=None,
+            type="weibo_post",
+            status="pending",
+            directory="",
+            directory_label="原子拾取测试",
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(job)
+        item = LibraryItem(
+            user_id=user_id,
+            prefix="500",
+            name="测试剧#1",
+            finished=False,
+            latest_episode=1,
+            previous_episode=None,
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(item)
+        session.flush()
+        session.add(
+            WeiboAutoPublishDispatch(
+                user_id=user_id,
+                library_item_id=item.id,
+                prefix="500",
+                publish_date="2026-12-30",
+                dedup_key="2026-12-30:1:0",
+                title_snapshot="测试剧更新至1集",
+                status="pending",
+                scheduled_at=now,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        session.commit()
+        item_id = item.id
+
+    with client.app.state.session_factory() as s1, client.app.state.session_factory() as s2:
+        from app.services.weibo_auto_publish import _claim_due_dispatch
+
+        claimed_1 = _claim_next_pending_job(s1, now)
+        claimed_2 = _claim_next_pending_job(s2, now)
+        assert claimed_1 is not None
+        assert claimed_1.status == "running"
+        assert claimed_2 is None
+
+        d_claim_1 = _claim_due_dispatch(s1, now)
+        d_claim_2 = _claim_due_dispatch(s2, now)
+        assert d_claim_1 is not None
+        assert d_claim_1.status == "running"
+        assert d_claim_2 is None
+
+    # Active partial unique index blocks duplicate active (pending/running/sent) dispatch
+    with client.app.state.session_factory() as session:
+        session.add(
+            WeiboAutoPublishDispatch(
+                user_id=user_id,
+                library_item_id=item_id,
+                prefix="500",
+                publish_date="2026-12-30",
+                dedup_key="2026-12-30:1:0",
+                title_snapshot="测试剧更新至1集",
+                status="pending",
+                scheduled_at=now,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        try:
+            session.commit()
+            raise AssertionError("Expected IntegrityError for duplicate active dispatch")
+        except IntegrityError:
+            session.rollback()
+

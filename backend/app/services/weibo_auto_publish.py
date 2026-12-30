@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.crud.accounts import get_for_user
@@ -544,11 +544,12 @@ def scan_user_auto_publish(
     moment = _aware(now)
     summary = ScanSummary()
 
-    cfg = session.scalars(
-        select(WeiboAutoPublishConfig).where(
-            WeiboAutoPublishConfig.user_id == user_id
-        )
-    ).first()
+    cfg_stmt = select(WeiboAutoPublishConfig).where(
+        WeiboAutoPublishConfig.user_id == user_id
+    )
+    if not force:
+        cfg_stmt = cfg_stmt.with_for_update(skip_locked=True)
+    cfg = session.scalars(cfg_stmt).first()
     if not force:
         if cfg is None or not cfg.enabled:
             return summary
@@ -687,29 +688,49 @@ def reclaim_stale_auto_publish(session: Session, now: datetime) -> None:
             row.updated_at = moment
 
 
+def _claim_due_dispatch(
+    session: Session, moment: datetime
+) -> WeiboAutoPublishDispatch | None:
+    """Atomically claim one due pending dispatch so concurrent workers cannot double-dispatch."""
+    while True:
+        candidate_id = session.scalar(
+            select(WeiboAutoPublishDispatch.id)
+            .where(
+                WeiboAutoPublishDispatch.status == "pending",
+                WeiboAutoPublishDispatch.scheduled_at <= moment,
+            )
+            .order_by(
+                WeiboAutoPublishDispatch.scheduled_at.asc(),
+                WeiboAutoPublishDispatch.id.asc(),
+            )
+            .limit(1)
+            .with_for_update(skip_locked=True)
+        )
+        if candidate_id is None:
+            return None
+        claimed = session.execute(
+            update(WeiboAutoPublishDispatch)
+            .where(
+                WeiboAutoPublishDispatch.id == candidate_id,
+                WeiboAutoPublishDispatch.status == "pending",
+            )
+            .values(status="running", updated_at=moment)
+        )
+        if claimed.rowcount == 1:
+            session.commit()
+            return session.get(WeiboAutoPublishDispatch, candidate_id)
+        session.rollback()
+
+
 def dispatch_due_auto_publish(session: Session, client, now: datetime) -> bool:
     """Pick one due pending auto-publish dispatch, create its post job, and record outcome."""
     moment = _aware(now)
-    row = session.scalars(
-        select(WeiboAutoPublishDispatch)
-        .where(
-            WeiboAutoPublishDispatch.status == "pending",
-            WeiboAutoPublishDispatch.scheduled_at <= moment,
-        )
-        .order_by(
-            WeiboAutoPublishDispatch.scheduled_at.asc(),
-            WeiboAutoPublishDispatch.id.asc(),
-        )
-        .limit(1)
-    ).first()
+    row = _claim_due_dispatch(session, moment)
     if row is None:
         return False
 
     dispatch_id = row.id
     user_id = row.user_id
-    row.status = "running"
-    row.updated_at = moment
-    session.commit()
 
     try:
         config = session.scalars(

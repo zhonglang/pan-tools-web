@@ -1,8 +1,9 @@
 import logging
 import time
+from datetime import datetime
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from app.services.bootstrap import ensure_admin
 from app.core.config import get_settings
@@ -25,6 +26,29 @@ JOB_TYPES = ("transfer", "share", "sync", "tieba_sync", "weibo_post")
 logger = logging.getLogger(__name__)
 
 
+def _claim_next_pending_job(session, now: datetime) -> Job | None:
+    """Atomically claim one pending job so concurrent workers never double-execute."""
+    while True:
+        candidate_id = session.scalar(
+            select(Job.id)
+            .where(Job.type.in_(JOB_TYPES), Job.status == "pending")
+            .order_by(Job.id)
+            .limit(1)
+            .with_for_update(skip_locked=True)
+        )
+        if candidate_id is None:
+            return None
+        claimed = session.execute(
+            update(Job)
+            .where(Job.id == candidate_id, Job.status == "pending")
+            .values(status="running", updated_at=now)
+        )
+        if claimed.rowcount == 1:
+            session.commit()
+            return session.get(Job, candidate_id)
+        session.rollback()
+
+
 def run_once(session_factory, client: httpx.Client) -> bool:
     now = now_utc()
     with session_factory() as session:
@@ -34,23 +58,9 @@ def run_once(session_factory, client: httpx.Client) -> bool:
         enqueue_tieba_daily(session, now)
         enqueue_auto_publish_scans(session, client, now)
         session.commit()
-        job = session.scalar(
-            select(Job)
-            .where(Job.type.in_(JOB_TYPES), Job.status == "running")
-            .order_by(Job.id)
-        )
-        if job is None:
-            job = session.scalar(
-                select(Job)
-                .where(Job.type.in_(JOB_TYPES), Job.status == "pending")
-                .order_by(Job.id)
-            )
+        job = _claim_next_pending_job(session, now)
         if job is None and dispatch_due_auto_publish(session, client, now):
-            job = session.scalar(
-                select(Job)
-                .where(Job.type.in_(JOB_TYPES), Job.status == "pending")
-                .order_by(Job.id)
-            )
+            job = _claim_next_pending_job(session, now)
         if job is None:
             session.commit()
             return False

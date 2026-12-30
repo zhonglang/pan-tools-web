@@ -9,6 +9,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -57,6 +58,19 @@ class WeiboAutoPublishDispatch(Base):
             "user_id",
             "library_item_id",
             "dedup_key",
+        ),
+        Index(
+            "uq_weibo_auto_publish_dispatches_active",
+            "user_id",
+            "library_item_id",
+            "dedup_key",
+            unique=True,
+            sqlite_where=text(
+                "library_item_id IS NOT NULL AND status IN ('pending', 'running', 'sent')"
+            ),
+            postgresql_where=text(
+                "library_item_id IS NOT NULL AND status IN ('pending', 'running', 'sent')"
+            ),
         ),
     )
 
