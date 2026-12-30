@@ -1,9 +1,11 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import overload
 
 import httpx
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import Response
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.adapters.weibo import WeiboApiError, fetch_profile
@@ -48,8 +50,9 @@ from app.services.weibo import (
     upsert_account,
 )
 from app.services.weibo_auto_publish import (
+    DEFAULT_POST_INTERVAL_MINUTES,
+    DEFAULT_SCAN_INTERVAL_MINUTES,
     cancel_dispatch,
-    get_or_create_config,
     list_dispatches,
     parse_account_ids,
     scan_user_auto_publish,
@@ -418,7 +421,48 @@ def create_manju_post(
     return to_job(job, items_for(session, job.id))
 
 
-def _auto_config_out(row: WeiboAutoPublishConfig) -> WeiboAutoPublishConfigOut:
+@overload
+def _utc_dt(dt: None) -> None: ...
+
+
+@overload
+def _utc_dt(dt: datetime) -> datetime: ...
+
+
+def _utc_dt(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _get_auto_config(
+    session: Session, user_id: int
+) -> WeiboAutoPublishConfig | None:
+    return session.scalar(
+        select(WeiboAutoPublishConfig).where(
+            WeiboAutoPublishConfig.user_id == user_id
+        )
+    )
+
+
+def _auto_config_out(
+    row: WeiboAutoPublishConfig | None,
+) -> WeiboAutoPublishConfigOut:
+    if row is None:
+        return WeiboAutoPublishConfigOut(
+            enabled=False,
+            account_mode="all",
+            weibo_account_ids=[],
+            auto_comment=True,
+            auto_tieba=False,
+            tieba_account_id=None,
+            tieba_forum="",
+            scan_interval_minutes=DEFAULT_SCAN_INTERVAL_MINUTES,
+            post_interval_minutes=DEFAULT_POST_INTERVAL_MINUTES,
+            last_scanned_at=None,
+        )
     return WeiboAutoPublishConfigOut(
         enabled=bool(row.enabled),
         account_mode=row.account_mode,  # type: ignore[arg-type]
@@ -429,7 +473,7 @@ def _auto_config_out(row: WeiboAutoPublishConfig) -> WeiboAutoPublishConfigOut:
         tieba_forum=row.tieba_forum or "",
         scan_interval_minutes=row.scan_interval_minutes,
         post_interval_minutes=row.post_interval_minutes,
-        last_scanned_at=row.last_scanned_at,
+        last_scanned_at=_utc_dt(row.last_scanned_at),
     )
 
 
@@ -442,16 +486,16 @@ def _auto_dispatch_out(row: WeiboAutoPublishDispatch) -> WeiboAutoPublishDispatc
         dedup_key=row.dedup_key,
         title_snapshot=row.title_snapshot,
         status=row.status,
-        scheduled_at=row.scheduled_at,
+        scheduled_at=_utc_dt(row.scheduled_at),
         job_id=row.job_id,
         error=row.error,
-        created_at=row.created_at,
-        updated_at=row.updated_at,
+        created_at=_utc_dt(row.created_at),
+        updated_at=_utc_dt(row.updated_at),
     )
 
 
 def _auto_state_out(
-    session: Session, user_id: int, cfg: WeiboAutoPublishConfig
+    session: Session, user_id: int, cfg: WeiboAutoPublishConfig | None
 ) -> WeiboAutoPublishStateOut:
     return WeiboAutoPublishStateOut(
         config=_auto_config_out(cfg),
@@ -465,11 +509,9 @@ def _auto_state_out(
 def get_manju_auto_publish(
     user: User = Depends(get_current_user),
     session: Session = Depends(get_db),
-    now: datetime = Depends(now_utc),
 ):
     _paid(user)
-    cfg = get_or_create_config(session, user.id, now)
-    session.commit()
+    cfg = _get_auto_config(session, user.id)
     return _auto_state_out(session, user.id, cfg)
 
 
@@ -511,11 +553,13 @@ def scan_manju_auto_publish(
     now: datetime = Depends(now_utc),
 ):
     _paid(user)
+    cfg = _get_auto_config(session, user.id)
+    if cfg is None or not cfg.enabled:
+        raise HTTPException(status_code=422, detail="请先开启自动发布开关")
     summary = scan_user_auto_publish(
         session, _pan_client(request), user.id, now, force=True
     )
     session.commit()
-    cfg = get_or_create_config(session, user.id, now)
     return WeiboAutoPublishScanOut(
         scanned_today=summary.scanned_today,
         enqueued=summary.enqueued,

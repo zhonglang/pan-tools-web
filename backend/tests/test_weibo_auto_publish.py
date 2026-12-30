@@ -1834,10 +1834,37 @@ def test_scan_and_dispatch_numeric_equivalent_folder(client, monkeypatch):
         get_settings.cache_clear()
 
 
+def _assert_utc_iso(value: str | None) -> None:
+    assert isinstance(value, str)
+    assert value.endswith("Z") or value.endswith("+00:00")
+
+
 def test_auto_publish_api_lifecycle(client, monkeypatch):
+    # Unauthenticated requests -> 401
+    client.cookies.clear()
+    assert client.get("/api/weibo/manju/auto-publish").status_code == 401
+    assert (
+        client.put("/api/weibo/manju/auto-publish", json={"enabled": False}).status_code
+        == 401
+    )
+    assert client.post("/api/weibo/manju/auto-publish/scan").status_code == 401
+    assert (
+        client.post("/api/weibo/manju/auto-publish/dispatches/1/cancel").status_code
+        == 401
+    )
+
+    # Free user -> 403 on all endpoints
     register(client, email="free-auto@example.com", plan="free")
-    free_res = client.get("/api/weibo/manju/auto-publish")
-    assert free_res.status_code == 403
+    assert client.get("/api/weibo/manju/auto-publish").status_code == 403
+    assert (
+        client.put("/api/weibo/manju/auto-publish", json={"enabled": False}).status_code
+        == 403
+    )
+    assert client.post("/api/weibo/manju/auto-publish/scan").status_code == 403
+    assert (
+        client.post("/api/weibo/manju/auto-publish/dispatches/1/cancel").status_code
+        == 403
+    )
 
     other_uid = register(client, email="other-auto-api@example.com", plan="paid")
     with client.app.state.session_factory() as session:
@@ -1861,6 +1888,40 @@ def test_auto_publish_api_lifecycle(client, monkeypatch):
     body = get_res.json()
     assert body["config"]["enabled"] is False
     assert body["dispatches"] == []
+
+    # GET does not write config row when none exists
+    with client.app.state.session_factory() as session:
+        assert (
+            session.scalars(
+                select(WeiboAutoPublishConfig).where(
+                    WeiboAutoPublishConfig.user_id == paid_uid
+                )
+            ).first()
+            is None
+        )
+
+    # Schema 422 validation checks
+    assert (
+        client.put(
+            "/api/weibo/manju/auto-publish",
+            json={"enabled": False, "tieba_forum": "x" * 257},
+        ).status_code
+        == 422
+    )
+    assert (
+        client.put(
+            "/api/weibo/manju/auto-publish",
+            json={"enabled": False, "weibo_account_ids": [0]},
+        ).status_code
+        == 422
+    )
+    assert (
+        client.put(
+            "/api/weibo/manju/auto-publish",
+            json={"enabled": False, "weibo_account_ids": [True]},
+        ).status_code
+        == 422
+    )
 
     invalid_put = client.put(
         "/api/weibo/manju/auto-publish",
@@ -1900,6 +1961,19 @@ def test_auto_publish_api_lifecycle(client, monkeypatch):
         )
         session.commit()
 
+    # POST /scan when enabled=False returns 422 and creates 0 dispatches
+    disabled_scan = client.post("/api/weibo/manju/auto-publish/scan")
+    assert disabled_scan.status_code == 422
+    with client.app.state.session_factory() as session:
+        assert (
+            session.scalars(
+                select(WeiboAutoPublishDispatch).where(
+                    WeiboAutoPublishDispatch.user_id == paid_uid
+                )
+            ).all()
+            == []
+        )
+
     put_res = client.put(
         "/api/weibo/manju/auto-publish",
         json={
@@ -1921,6 +1995,20 @@ def test_auto_publish_api_lifecycle(client, monkeypatch):
     scan_body = scan_res.json()
     assert scan_body["enqueued"] == 1
     assert len(scan_body["dispatches"]) == 1
+    _assert_utc_iso(scan_body["config"]["last_scanned_at"])
+    _assert_utc_iso(scan_body["dispatches"][0]["scheduled_at"])
+    _assert_utc_iso(scan_body["dispatches"][0]["created_at"])
+    _assert_utc_iso(scan_body["dispatches"][0]["updated_at"])
+
+    # Separate GET after persistence also serializes UTC-aware datetimes
+    persisted_get = client.get("/api/weibo/manju/auto-publish")
+    assert persisted_get.status_code == 200
+    persisted_body = persisted_get.json()
+    _assert_utc_iso(persisted_body["config"]["last_scanned_at"])
+    _assert_utc_iso(persisted_body["dispatches"][0]["scheduled_at"])
+    _assert_utc_iso(persisted_body["dispatches"][0]["created_at"])
+    _assert_utc_iso(persisted_body["dispatches"][0]["updated_at"])
+
     dispatch_id = scan_body["dispatches"][0]["id"]
     assert scan_body["dispatches"][0]["status"] == "pending"
 

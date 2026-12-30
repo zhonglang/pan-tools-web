@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field
 
@@ -7,11 +7,13 @@ from pydantic import BaseModel, Field
 class WeiboAutoPublishConfigIn(BaseModel):
     enabled: bool = False
     account_mode: Literal["all", "selected"] = "all"
-    weibo_account_ids: list[int] = Field(default_factory=list)
+    weibo_account_ids: list[Annotated[int, Field(strict=True, ge=1)]] = Field(
+        default_factory=list, max_length=100
+    )
     auto_comment: bool = True
     auto_tieba: bool = False
-    tieba_account_id: int | None = None
-    tieba_forum: str = ""
+    tieba_account_id: Annotated[int, Field(strict=True, ge=1)] | None = None
+    tieba_forum: str = Field(default="", max_length=256)
 
 
 class WeiboAutoPublishConfigOut(BaseModel):
