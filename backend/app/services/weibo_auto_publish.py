@@ -653,7 +653,7 @@ def enqueue_auto_publish_scans(
 
 
 def list_dispatches(
-    session: Session, user_id: int, limit: int = 50
+    session: Session, user_id: int, limit: int = 200
 ) -> list[WeiboAutoPublishDispatch]:
     """Return auto-publish dispatch records for a user ordered newest first."""
     return list(

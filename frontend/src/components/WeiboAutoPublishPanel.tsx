@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
+import TablePager, { PAGE_SIZE, pageOf } from "./TablePager";
 import {
   api,
   type TiebaAccount,
@@ -79,6 +80,8 @@ export default function WeiboAutoPublishPanel({
 
   const [savedConfig, setSavedConfig] = useState<WeiboAutoPublishConfig | null>(null);
   const [dispatches, setDispatches] = useState<WeiboAutoPublishDispatch[]>([]);
+  const [dispatchPage, setDispatchPage] = useState(1);
+  const [dispatchPageSize, setDispatchPageSize] = useState(PAGE_SIZE);
 
   // Form state synced with savedConfig
   const [enabled, setEnabled] = useState(false);
@@ -344,6 +347,9 @@ export default function WeiboAutoPublishPanel({
       if (!mountedRef.current || seq !== stateSeqRef.current) return;
       setSavedConfig(res.config);
       setDispatches(res.dispatches);
+      if (res.enqueued > 0) {
+        setDispatchPage(1);
+      }
       if (res.error) {
         onError(res.error);
       } else {
@@ -404,6 +410,11 @@ export default function WeiboAutoPublishPanel({
 
   const scanDisabled =
     loading || saving || scanning || !savedConfig?.enabled || hasUnsavedChanges;
+
+  const pagedDispatches = useMemo(
+    () => pageOf(dispatches, dispatchPage, dispatchPageSize),
+    [dispatches, dispatchPage, dispatchPageSize],
+  );
 
   return (
     <div className="space-y-4" role="tabpanel">
@@ -764,24 +775,21 @@ export default function WeiboAutoPublishPanel({
             暂无定时调度记录，开启自动发布并扫描后将在此展示待发队列与历史状态
           </p>
         ) : (
-          <div className="mt-4 divide-y divide-line/60 rounded-xl border border-line/80">
-            {dispatches.map((row) => {
-              const meta = DISPATCH_STATUS_META[row.status] ?? {
-                label: row.status,
-                badgeClass: "border-line bg-muted text-ink/70",
-              };
-              const isCancelling = cancellingIds.has(row.id);
-              return (
-                <article
-                  key={row.id}
-                  className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
-                >
-                  <div className="min-w-0 flex-1 space-y-1">
+          <div className="mt-4 overflow-hidden rounded-xl border border-line/80">
+            <div className="divide-y divide-line/60 md:hidden">
+              {pagedDispatches.rows.map((row) => {
+                const meta = DISPATCH_STATUS_META[row.status] ?? {
+                  label: row.status,
+                  badgeClass: "border-line bg-muted text-ink/70",
+                };
+                const isCancelling = cancellingIds.has(row.id);
+                return (
+                  <article key={row.id} className="space-y-2 px-4 py-3">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="rounded-md bg-muted px-2 py-0.5 text-xs font-semibold text-ink">
                         {row.prefix}
                       </span>
-                      <span className="truncate text-sm font-medium text-ink">
+                      <span className="min-w-0 flex-1 truncate text-sm font-medium text-ink">
                         {row.title_snapshot}
                       </span>
                       <span
@@ -790,39 +798,123 @@ export default function WeiboAutoPublishPanel({
                         {meta.label}
                       </span>
                     </div>
-                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-ink/55">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-ink/55">
                       <span className="tabular-nums">
                         计划时间：{formatShanghaiTime(row.scheduled_at)}
                       </span>
-                      {row.error ? (
-                        <span className="text-danger">{row.error}</span>
-                      ) : null}
+                      <div className="flex items-center gap-2">
+                        {row.status === "pending" ? (
+                          <button
+                            type="button"
+                            className="btn btn-secondary !h-7 !rounded-lg !px-2.5 !text-xs !font-medium"
+                            disabled={isCancelling}
+                            onClick={() => void handleCancelDispatch(row)}
+                          >
+                            {isCancelling ? "取消中…" : "取消"}
+                          </button>
+                        ) : null}
+                        {row.job_id != null ? (
+                          <Link
+                            to={`/jobs/${row.job_id}`}
+                            className="inline-flex h-7 items-center rounded-lg border border-line bg-white px-2.5 text-xs font-medium text-primary-dark transition hover:border-primary"
+                          >
+                            查看任务
+                          </Link>
+                        ) : null}
+                      </div>
                     </div>
-                  </div>
+                    {row.error ? (
+                      <p className="text-xs text-danger">{row.error}</p>
+                    ) : null}
+                  </article>
+                );
+              })}
+            </div>
 
-                  <div className="flex shrink-0 items-center gap-2">
-                    {row.status === "pending" ? (
-                      <button
-                        type="button"
-                        className="btn btn-secondary !h-8 !rounded-lg !px-3 !text-xs !font-medium"
-                        disabled={isCancelling}
-                        onClick={() => void handleCancelDispatch(row)}
-                      >
-                        {isCancelling ? "取消中…" : "取消"}
-                      </button>
-                    ) : null}
-                    {row.job_id != null ? (
-                      <Link
-                        to={`/jobs/${row.job_id}`}
-                        className="inline-flex h-8 items-center rounded-lg border border-line bg-white px-3 text-xs font-medium text-primary-dark transition hover:border-primary"
-                      >
-                        查看任务
-                      </Link>
-                    ) : null}
-                  </div>
-                </article>
-              );
-            })}
+            <div className="hidden overflow-x-auto md:block">
+              <table className="w-full border-collapse text-left text-sm">
+                <thead className="bg-canvas text-[12px] text-ink/50">
+                  <tr>
+                    <th className="px-4 py-3 font-medium">编号</th>
+                    <th className="px-4 py-3 font-medium">漫剧标题</th>
+                    <th className="px-4 py-3 font-medium">状态</th>
+                    <th className="px-4 py-3 font-medium">计划时间</th>
+                    <th className="px-4 py-3 font-medium">说明</th>
+                    <th className="px-4 py-3 font-medium text-right">操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {pagedDispatches.rows.map((row) => {
+                    const meta = DISPATCH_STATUS_META[row.status] ?? {
+                      label: row.status,
+                      badgeClass: "border-line bg-muted text-ink/70",
+                    };
+                    const isCancelling = cancellingIds.has(row.id);
+                    return (
+                      <tr key={row.id} className="border-t border-line hover:bg-canvas">
+                        <td className="whitespace-nowrap px-4 py-3">
+                          <span className="rounded-md bg-muted px-2 py-0.5 text-xs font-semibold text-ink">
+                            {row.prefix}
+                          </span>
+                        </td>
+                        <td className="max-w-xs truncate px-4 py-3 font-medium text-ink">
+                          {row.title_snapshot}
+                        </td>
+                        <td className="whitespace-nowrap px-4 py-3">
+                          <span
+                            className={`inline-flex rounded-full border px-2.5 py-0.5 text-xs font-medium ${meta.badgeClass}`}
+                          >
+                            {meta.label}
+                          </span>
+                        </td>
+                        <td className="whitespace-nowrap px-4 py-3 text-xs tabular-nums text-ink/70">
+                          {formatShanghaiTime(row.scheduled_at)}
+                        </td>
+                        <td className="max-w-xs truncate px-4 py-3 text-xs text-danger">
+                          {row.error || <span className="text-ink/35">—</span>}
+                        </td>
+                        <td className="whitespace-nowrap px-4 py-3 text-right">
+                          <div className="inline-flex items-center gap-2">
+                            {row.status === "pending" ? (
+                              <button
+                                type="button"
+                                className="btn btn-secondary !h-7 !rounded-lg !px-2.5 !text-xs !font-medium"
+                                disabled={isCancelling}
+                                onClick={() => void handleCancelDispatch(row)}
+                              >
+                                {isCancelling ? "取消中…" : "取消"}
+                              </button>
+                            ) : null}
+                            {row.job_id != null ? (
+                              <Link
+                                to={`/jobs/${row.job_id}`}
+                                className="inline-flex h-7 items-center rounded-lg border border-line bg-white px-2.5 text-xs font-medium text-primary-dark transition hover:border-primary"
+                              >
+                                查看任务
+                              </Link>
+                            ) : null}
+                            {row.status !== "pending" && row.job_id == null ? (
+                              <span className="text-xs text-ink/35">—</span>
+                            ) : null}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            <TablePager
+              page={pagedDispatches.page}
+              total={dispatches.length}
+              pageSize={dispatchPageSize}
+              onPage={setDispatchPage}
+              onPageSize={(size) => {
+                setDispatchPageSize(size);
+                setDispatchPage(1);
+              }}
+            />
           </div>
         )}
       </section>
