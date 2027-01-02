@@ -38,6 +38,7 @@ export type WeiboAutoPublishConfig = {
   tieba_forum: string;
   scan_interval_minutes: number;
   post_interval_minutes: number;
+  blacklist_prefixes: string[];
   last_scanned_at: string | null;
 };
 
@@ -67,6 +68,7 @@ export type WeiboAutoPublishScanResult = {
   skipped_dedup: number;
   skipped_no_images: number;
   skipped_invalid: number;
+  skipped_blacklisted: number;
   error: string | null;
   config: WeiboAutoPublishConfig;
   dispatches: WeiboAutoPublishDispatch[];
@@ -516,6 +518,7 @@ export const api = {
     tieba_account_id: number | null;
     tieba_forum: string;
     scan_interval_minutes: number;
+    blacklist_prefixes: string[];
   }) =>
     request<WeiboAutoPublishState>("/api/weibo/manju/auto-publish", {
       method: "PUT",

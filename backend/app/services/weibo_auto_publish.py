@@ -54,6 +54,7 @@ class ScanSummary:
     skipped_dedup: int = 0
     skipped_no_images: int = 0
     skipped_invalid: int = 0
+    skipped_blacklisted: int = 0
     error: str | None = None
 
 
@@ -75,6 +76,26 @@ def shanghai_day_key(now: datetime) -> str:
     return _aware(now).astimezone(SHANGHAI).strftime("%Y-%m-%d")
 
 
+def resolve_scan_day_key(
+    now: datetime,
+    last_scanned_at: datetime | None,
+    scan_interval_minutes: int,
+) -> str:
+    """Resolve target day key; first scan right after midnight targets yesterday."""
+    local_now = _aware(now).astimezone(SHANGHAI)
+    today_key = local_now.strftime("%Y-%m-%d")
+    window_minutes = min(
+        max(int(scan_interval_minutes or DEFAULT_SCAN_INTERVAL_MINUTES), 60),
+        120,
+    )
+    minutes_since_midnight = local_now.hour * 60 + local_now.minute
+    if minutes_since_midnight < window_minutes and (
+        last_scanned_at is None or shanghai_day_key(last_scanned_at) < today_key
+    ):
+        return (local_now - timedelta(days=1)).strftime("%Y-%m-%d")
+    return today_key
+
+
 def is_library_item_updated_on(item: LibraryItem, day_key: str) -> bool:
     """Check whether a library item was created or updated with a new episode on day_key."""
     if item.created_at is not None and shanghai_day_key(item.created_at) == day_key:
@@ -91,14 +112,18 @@ def is_library_item_updated_on(item: LibraryItem, day_key: str) -> bool:
 
 
 def find_today_updated_library_items(
-    session: Session, user_id: int, now: datetime
+    session: Session,
+    user_id: int,
+    now: datetime,
+    *,
+    day_key: str | None = None,
 ) -> list[LibraryItem]:
-    """Find user's library items created or episode-updated today in Shanghai time, sorted by prefix."""
-    day_key = shanghai_day_key(now)
+    """Find user's library items created or episode-updated on day_key in Shanghai time, sorted by prefix."""
+    target_day = day_key or shanghai_day_key(now)
     rows = session.scalars(
         select(LibraryItem).where(LibraryItem.user_id == user_id)
     ).all()
-    matched = [row for row in rows if is_library_item_updated_on(row, day_key)]
+    matched = [row for row in rows if is_library_item_updated_on(row, target_day)]
     return sorted(matched, key=lambda row: _prefix_sort_key(row.prefix))
 
 
@@ -133,6 +158,53 @@ def parse_account_ids(raw_json: str | None) -> list[int]:
     if not isinstance(parsed, list):
         return []
     return _normalize_account_ids(parsed)
+
+
+def parse_blacklist_prefixes(raw_json: str | None) -> list[str]:
+    """Parse JSON list of blacklisted drama prefixes while preserving order."""
+    if not raw_json:
+        return []
+    try:
+        parsed = json.loads(raw_json)
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return normalize_blacklist_prefixes(str(item) for item in parsed if item is not None)
+
+
+def normalize_blacklist_prefixes(values) -> list[str]:
+    prefixes: list[str] = []
+    seen_keys: set[tuple[int, int | str]] = set()
+    for raw in values:
+        if isinstance(raw, bool):
+            continue
+        cleaned = str(raw or "").strip()
+        if not cleaned or len(cleaned) > 16:
+            continue
+        key: tuple[int, int | str] = (
+            (0, int(cleaned)) if cleaned.isdigit() else (1, cleaned)
+        )
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        prefixes.append(cleaned)
+    return prefixes
+
+
+def _build_blacklist_sets(prefixes: list[str]) -> tuple[set[str], set[int]]:
+    exact = {p for p in prefixes if p}
+    nums = {int(p) for p in prefixes if p.isdigit()}
+    return exact, nums
+
+
+def _is_blacklisted(prefix: str, exact: set[str], nums: set[int]) -> bool:
+    cleaned = (prefix or "").strip()
+    if not cleaned:
+        return False
+    if cleaned in exact:
+        return True
+    return cleaned.isdigit() and int(cleaned) in nums
 
 
 def _normalize_account_ids(values: list[int] | tuple[int, ...]) -> list[int]:
@@ -174,6 +246,7 @@ def get_or_create_config(
         tieba_forum="",
         scan_interval_minutes=DEFAULT_SCAN_INTERVAL_MINUTES,
         post_interval_minutes=DEFAULT_POST_INTERVAL_MINUTES,
+        blacklist_prefixes_json="[]",
         created_at=moment,
         updated_at=moment,
     )
@@ -240,6 +313,7 @@ def update_config(
     tieba_account_id: int | None = None,
     tieba_forum: str = "",
     scan_interval_minutes: int = DEFAULT_SCAN_INTERVAL_MINUTES,
+    blacklist_prefixes: list[str] | tuple[str, ...] = (),
     now: datetime,
     client=None,
 ) -> WeiboAutoPublishConfig:
@@ -260,6 +334,8 @@ def update_config(
         )
 
     selected_ids = _normalize_account_ids(weibo_account_ids)
+    cleaned_blacklist = normalize_blacklist_prefixes(blacklist_prefixes)
+    bl_exact, bl_nums = _build_blacklist_sets(cleaned_blacklist)
     if mode == "selected":
         for account_id in selected_ids:
             if get_weibo_account(session, user_id, account_id) is None:
@@ -318,7 +394,22 @@ def update_config(
     cfg.tieba_account_id = tieba_account_id
     cfg.tieba_forum = resolved_forum
     cfg.scan_interval_minutes = scan_interval_minutes
+    cfg.blacklist_prefixes_json = json.dumps(cleaned_blacklist, ensure_ascii=False)
     cfg.updated_at = moment
+
+    if cfg.enabled and cleaned_blacklist:
+        pending_rows = session.scalars(
+            select(WeiboAutoPublishDispatch).where(
+                WeiboAutoPublishDispatch.user_id == user_id,
+                WeiboAutoPublishDispatch.status == "pending",
+            )
+        ).all()
+        for row in pending_rows:
+            if _is_blacklisted(row.prefix, bl_exact, bl_nums):
+                row.status = "cancelled"
+                row.error = "漫剧已加入黑名单"
+                row.updated_at = moment
+
     session.flush()
     return cfg
 
@@ -436,6 +527,8 @@ def _collect_dispatch_candidates(
     day_key: str,
     folder_by_exact: dict[str, DirEntry],
     folder_by_num: dict[int, DirEntry],
+    blacklist_exact: set[str],
+    blacklist_nums: set[int],
     moment: datetime,
     summary: ScanSummary,
 ) -> tuple[list[tuple[LibraryItem, str, str, str]], bool]:
@@ -458,6 +551,10 @@ def _collect_dispatch_candidates(
         cleaned_name = clean_title_markers(item.name or "")
         if not prefix or not cleaned_name:
             summary.skipped_invalid += 1
+            continue
+
+        if _is_blacklisted(prefix, blacklist_exact, blacklist_nums):
+            summary.skipped_blacklisted += 1
             continue
 
         dedup_key = build_dedup_key(day_key, item)
@@ -588,6 +685,13 @@ def scan_user_auto_publish(
     if cfg is None:
         cfg = get_or_create_config(session, user_id, moment)
 
+    prev_scanned_at = cfg.last_scanned_at
+    day_key = resolve_scan_day_key(
+        moment,
+        prev_scanned_at,
+        int(cfg.scan_interval_minutes or DEFAULT_SCAN_INTERVAL_MINUTES),
+    )
+
     context = _validate_scan_context(
         session, client, user_id, cfg, moment, summary
     )
@@ -595,12 +699,15 @@ def scan_user_auto_publish(
         return summary
     pan_account, pan_adapter, pan_cookie, root_children = context
 
-    day_key = shanghai_day_key(moment)
-    items = find_today_updated_library_items(session, user_id, moment)
+    items = find_today_updated_library_items(
+        session, user_id, moment, day_key=day_key
+    )
     summary.scanned_today = len(items)
     if not items:
         return summary
 
+    blacklist_prefixes = parse_blacklist_prefixes(cfg.blacklist_prefixes_json)
+    blacklist_exact, blacklist_nums = _build_blacklist_sets(blacklist_prefixes)
     folder_by_exact, folder_by_num = _index_root_folders(root_children)
     to_enqueue, aborted_auth = _collect_dispatch_candidates(
         session,
@@ -612,6 +719,8 @@ def scan_user_auto_publish(
         day_key,
         folder_by_exact,
         folder_by_num,
+        blacklist_exact,
+        blacklist_nums,
         moment,
         summary,
     )
@@ -761,6 +870,17 @@ def dispatch_due_auto_publish(session: Session, client, now: datetime) -> bool:
         ):
             row.status = "cancelled"
             row.error = "自动发布已关闭或权限不可用"
+            row.updated_at = moment
+            session.commit()
+            return False
+
+        blacklist_prefixes = parse_blacklist_prefixes(
+            config.blacklist_prefixes_json
+        )
+        bl_exact, bl_nums = _build_blacklist_sets(blacklist_prefixes)
+        if _is_blacklisted(row.prefix, bl_exact, bl_nums):
+            row.status = "cancelled"
+            row.error = "漫剧在黑名单中"
             row.updated_at = moment
             session.commit()
             return False

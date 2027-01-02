@@ -33,6 +33,7 @@ class WeiboAutoPublishConfig(Base):
     tieba_forum: Mapped[str] = mapped_column(String(256), default="")
     scan_interval_minutes: Mapped[int] = mapped_column(Integer, default=30)
     post_interval_minutes: Mapped[int] = mapped_column(Integer, default=10)
+    blacklist_prefixes_json: Mapped[str] = mapped_column(Text, default="[]")
     last_scanned_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )

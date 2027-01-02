@@ -2285,3 +2285,260 @@ def test_custom_scan_interval_api_and_worker(client, monkeypatch):
         )
         session.commit()
 
+
+def test_blacklist_skips_scan_cancels_pending_and_blocks_dispatch(client, monkeypatch):
+    from app.services.weibo_auto_publish import (
+        dispatch_due_auto_publish,
+        scan_user_auto_publish,
+        update_config,
+    )
+
+    user_id = register(client, email="blacklist-auto@example.com")
+    now = datetime(2027, 1, 2, 12, 0, tzinfo=ZoneInfo("Asia/Shanghai")).astimezone(
+        timezone.utc
+    )
+    tree = {
+        "/漫剧图": [
+            DirEntry(name=code, path=f"/漫剧图/{code}", is_dir=True)
+            for code in ("001", "002", "009", "010")
+        ]
+    }
+    files: dict[str, bytes] = {}
+    for code in ("001", "002", "009", "010"):
+        tree[f"/漫剧图/{code}"] = [
+            DirEntry(name="a.jpg", path=f"/漫剧图/{code}/a.jpg", is_dir=False)
+        ]
+        files[f"/漫剧图/{code}/a.jpg"] = b"pic"
+    install_fake_pan(monkeypatch, tree, files)
+
+    with client.app.state.session_factory() as session:
+        wb_id = add_weibo_account(session, user_id, "wb-bl", "黑名单微")
+        pan_id = add_pan_account(session, user_id)
+        seed_image_source(session, user_id, pan_id)
+        for code in ("001", "002", "009", "010"):
+            session.add(
+                LibraryItem(
+                    user_id=user_id,
+                    prefix=code,
+                    name=f"剧{code}#5",
+                    finished=False,
+                    latest_episode=5,
+                    previous_episode=None,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+        session.commit()
+
+    # Save config with blacklist ["002", "9"] via API ("9" matches "009")
+    put_res = client.put(
+        "/api/weibo/manju/auto-publish",
+        json={
+            "enabled": True,
+            "account_mode": "selected",
+            "weibo_account_ids": [wb_id],
+            "auto_comment": True,
+            "auto_tieba": False,
+            "scan_interval_minutes": 30,
+            "blacklist_prefixes": ["002", "9", "002"],
+        },
+    )
+    assert put_res.status_code == 200, put_res.text
+    assert put_res.json()["config"]["blacklist_prefixes"] == ["002", "9"]
+
+    scan_res = client.post("/api/weibo/manju/auto-publish/scan")
+    assert scan_res.status_code == 200, scan_res.text
+    scan_body = scan_res.json()
+    assert scan_body["enqueued"] == 2
+    assert scan_body["skipped_blacklisted"] == 2
+    assert [row["prefix"] for row in scan_body["dispatches"]] == ["010", "001"]
+
+    # Adding 010 to blacklist cancels its pending dispatch while leaving 001 pending
+    put_res2 = client.put(
+        "/api/weibo/manju/auto-publish",
+        json={
+            "enabled": True,
+            "account_mode": "selected",
+            "weibo_account_ids": [wb_id],
+            "auto_comment": True,
+            "auto_tieba": False,
+            "scan_interval_minutes": 30,
+            "blacklist_prefixes": ["002", "9", "010"],
+        },
+    )
+    assert put_res2.status_code == 200
+    by_prefix = {row["prefix"]: row for row in put_res2.json()["dispatches"]}
+    assert by_prefix["010"]["status"] == "cancelled"
+    assert "黑名单" in (by_prefix["010"]["error"] or "")
+    assert by_prefix["001"]["status"] == "pending"
+
+    # Even if a pending dispatch exists for a blacklisted prefix, dispatch_due_auto_publish cancels it
+    with client.app.state.session_factory() as session:
+        session.add(
+            WeiboAutoPublishDispatch(
+                user_id=user_id,
+                library_item_id=None,
+                prefix="002",
+                publish_date="2027-01-02",
+                dedup_key="2027-01-02:5:0",
+                title_snapshot="剧002更新至5集",
+                status="pending",
+                scheduled_at=now - timedelta(minutes=1),
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        session.commit()
+        assert dispatch_due_auto_publish(session, None, now) is False
+        row_002 = session.scalars(
+            select(WeiboAutoPublishDispatch).where(
+                WeiboAutoPublishDispatch.user_id == user_id,
+                WeiboAutoPublishDispatch.prefix == "002",
+            )
+        ).one()
+        assert row_002.status == "cancelled"
+        assert "黑名单" in (row_002.error or "")
+
+        # Removing 002 from blacklist allows scanning it again
+        update_config(
+            session,
+            user_id,
+            enabled=True,
+            account_mode="selected",
+            weibo_account_ids=[wb_id],
+            auto_comment=True,
+            auto_tieba=False,
+            scan_interval_minutes=30,
+            blacklist_prefixes=["9", "010"],
+            now=now,
+        )
+        summary = scan_user_auto_publish(session, None, user_id, now, force=True)
+        assert summary.enqueued == 1
+        assert summary.skipped_blacklisted == 2
+
+
+def test_midnight_crossover_scan_queries_yesterday_then_today(client, monkeypatch):
+    from app.services.weibo_auto_publish import enqueue_auto_publish_scans, update_config
+
+    user_id = register(client, email="midnight-cross@example.com")
+    sh = ZoneInfo("Asia/Shanghai")
+    yest_2340 = datetime(2027, 1, 1, 23, 40, tzinfo=sh).astimezone(timezone.utc)
+    yest_2350 = datetime(2027, 1, 1, 23, 50, tzinfo=sh).astimezone(timezone.utc)
+    today_0005 = datetime(2027, 1, 2, 0, 5, tzinfo=sh).astimezone(timezone.utc)
+    today_0010 = datetime(2027, 1, 2, 0, 10, tzinfo=sh).astimezone(timezone.utc)
+    today_0040 = datetime(2027, 1, 2, 0, 40, tzinfo=sh).astimezone(timezone.utc)
+
+    tree = {
+        "/漫剧图": [
+            DirEntry(name=code, path=f"/漫剧图/{code}", is_dir=True)
+            for code in ("001", "002", "003")
+        ]
+    }
+    for code in ("001", "002", "003"):
+        tree[f"/漫剧图/{code}"] = [
+            DirEntry(name="a.jpg", path=f"/漫剧图/{code}/a.jpg", is_dir=False)
+        ]
+    install_fake_pan(monkeypatch, tree, {})
+
+    with client.app.state.session_factory() as session:
+        wb_id = add_weibo_account(session, user_id, "wb-mid", "凌晨微")
+        pan_id = add_pan_account(session, user_id)
+        seed_image_source(session, user_id, pan_id)
+
+        item_001 = LibraryItem(
+            user_id=user_id,
+            prefix="001",
+            name="昨夜更新剧#10",
+            finished=False,
+            latest_episode=10,
+            previous_episode=9,
+            created_at=yest_2340 - timedelta(days=2),
+            updated_at=yest_2350,
+        )
+        item_002 = LibraryItem(
+            user_id=user_id,
+            prefix="002",
+            name="昨夜已发剧#20",
+            finished=False,
+            latest_episode=20,
+            previous_episode=19,
+            created_at=yest_2340 - timedelta(days=2),
+            updated_at=yest_2340 - timedelta(minutes=10),
+        )
+        item_003 = LibraryItem(
+            user_id=user_id,
+            prefix="003",
+            name="今日凌晨新增剧#1",
+            finished=False,
+            latest_episode=1,
+            previous_episode=None,
+            created_at=today_0005,
+            updated_at=today_0005,
+        )
+        session.add_all([item_001, item_002, item_003])
+        session.flush()
+
+        cfg = update_config(
+            session,
+            user_id,
+            enabled=True,
+            account_mode="selected",
+            weibo_account_ids=[wb_id],
+            auto_comment=True,
+            auto_tieba=False,
+            scan_interval_minutes=30,
+            now=yest_2340,
+        )
+        cfg.last_scanned_at = yest_2340
+
+        # 002 already sent at 23:40 on 2027-01-01
+        session.add(
+            WeiboAutoPublishDispatch(
+                user_id=user_id,
+                library_item_id=item_002.id,
+                prefix="002",
+                publish_date="2027-01-01",
+                dedup_key="2027-01-01:20:0",
+                title_snapshot="昨夜已发剧更新至20集",
+                status="sent",
+                scheduled_at=yest_2340,
+                created_at=yest_2340,
+                updated_at=yest_2340,
+            )
+        )
+        session.commit()
+
+        # 00:10 cross-midnight scan: queries yesterday (2027-01-01), dedups 002, enqueues 001 (NOT 003)
+        assert enqueue_auto_publish_scans(session, None, today_0010) == 1
+        session.commit()
+        rows_after_0010 = session.scalars(
+            select(WeiboAutoPublishDispatch)
+            .where(WeiboAutoPublishDispatch.user_id == user_id)
+            .order_by(WeiboAutoPublishDispatch.id.asc())
+        ).all()
+        assert [(r.prefix, r.publish_date) for r in rows_after_0010] == [
+            ("002", "2027-01-01"),
+            ("001", "2027-01-01"),
+        ]
+
+        # 00:40 next scan: already scanned on 2027-01-02, so now queries today (2027-01-02) -> enqueues 003
+        assert enqueue_auto_publish_scans(session, None, today_0040) == 1
+        session.commit()
+        rows_after_0040 = session.scalars(
+            select(WeiboAutoPublishDispatch)
+            .where(WeiboAutoPublishDispatch.user_id == user_id)
+            .order_by(WeiboAutoPublishDispatch.id.asc())
+        ).all()
+        assert [(r.prefix, r.publish_date) for r in rows_after_0040] == [
+            ("002", "2027-01-01"),
+            ("001", "2027-01-01"),
+            ("003", "2027-01-02"),
+        ]
+
+        # Non-midnight restart (e.g. 14:00 afternoon after yesterday's last scan) queries today, not yesterday
+        from app.services.weibo_auto_publish import resolve_scan_day_key
+
+        afternoon_1400 = datetime(2027, 1, 2, 14, 0, tzinfo=sh).astimezone(timezone.utc)
+        assert resolve_scan_day_key(afternoon_1400, yest_2340, 30) == "2027-01-02"
+        assert resolve_scan_day_key(today_0010, None, 30) == "2027-01-01"
+

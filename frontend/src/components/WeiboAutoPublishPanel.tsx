@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
+import ClearableSelect from "./ClearableSelect";
 import TablePager, { PAGE_SIZE, pageOf } from "./TablePager";
 import {
   api,
+  type LibraryItem,
   type TiebaAccount,
   type WeiboAccount,
   type WeiboAutoPublishConfig,
@@ -41,6 +43,16 @@ function formatShanghaiTime(value: string | null) {
   const date = parseUtcIso(value);
   if (Number.isNaN(date.getTime())) return value;
   return shanghaiTimeFormatter.format(date);
+}
+
+function sameStringSet(a: string[], b: string[]) {
+  const sa = new Set(a.map((item) => item.trim()).filter(Boolean));
+  const sb = new Set(b.map((item) => item.trim()).filter(Boolean));
+  if (sa.size !== sb.size) return false;
+  for (const item of sa) {
+    if (!sb.has(item)) return false;
+  }
+  return true;
 }
 
 const SCAN_INTERVAL_PRESETS = [15, 30, 60, 120] as const;
@@ -92,6 +104,9 @@ export default function WeiboAutoPublishPanel({
   const [tiebaAccountId, setTiebaAccountId] = useState<number | null>(null);
   const [tiebaForum, setTiebaForum] = useState("");
   const [scanIntervalMinutes, setScanIntervalMinutes] = useState(30);
+  const [blacklistPrefixes, setBlacklistPrefixes] = useState<string[]>([]);
+  const [blacklistDraft, setBlacklistDraft] = useState("");
+  const [libraryItems, setLibraryItems] = useState<LibraryItem[]>([]);
 
   const [tiebaForums, setTiebaForums] = useState<{ name: string; fid: string }[]>([]);
   const [tiebaForumsLoading, setTiebaForumsLoading] = useState(false);
@@ -126,6 +141,7 @@ export default function WeiboAutoPublishPanel({
     setTiebaAccountId(cfg.tieba_account_id);
     setTiebaForum(cfg.tieba_forum || "");
     setScanIntervalMinutes(cfg.scan_interval_minutes || 30);
+    setBlacklistPrefixes(cfg.blacklist_prefixes || []);
   }, []);
 
   const loadState = useCallback(
@@ -164,6 +180,12 @@ export default function WeiboAutoPublishPanel({
 
   useEffect(() => {
     void runInitialLoad();
+    api
+      .library()
+      .then((rows) => {
+        if (mountedRef.current) setLibraryItems(rows);
+      })
+      .catch(() => undefined);
   }, [runInitialLoad]);
 
   // Keep a valid default Tieba account selected once accounts & config have loaded
@@ -245,6 +267,9 @@ export default function WeiboAutoPublishPanel({
     if (autoComment !== savedConfig.auto_comment) return true;
     if (autoTieba !== savedConfig.auto_tieba) return true;
     if (scanIntervalMinutes !== savedConfig.scan_interval_minutes) return true;
+    if (!sameStringSet(blacklistPrefixes, savedConfig.blacklist_prefixes || [])) {
+      return true;
+    }
     if (autoTieba) {
       if ((tiebaAccountId ?? null) !== (savedConfig.tieba_account_id ?? null)) return true;
       if (tiebaForum.trim() !== (savedConfig.tieba_forum || "").trim()) return true;
@@ -258,6 +283,7 @@ export default function WeiboAutoPublishPanel({
     autoComment,
     autoTieba,
     scanIntervalMinutes,
+    blacklistPrefixes,
     tiebaAccountId,
     tiebaForum,
   ]);
@@ -274,6 +300,75 @@ export default function WeiboAutoPublishPanel({
     } else {
       setSelectedWeiboIds(validWeiboAccounts.map((row) => row.id));
     }
+  }
+
+  const libraryNameByPrefix = useMemo(() => {
+    const exact = new Map<string, string>();
+    const byNum = new Map<number, string>();
+    for (const item of libraryItems) {
+      const prefix = (item.prefix || "").trim();
+      const name = (item.name || "").split("#", 1)[0].trim();
+      if (!prefix || !name) continue;
+      exact.set(prefix, name);
+      if (/^\d+$/.test(prefix)) {
+        byNum.set(Number.parseInt(prefix, 10), name);
+      }
+    }
+    return { exact, byNum };
+  }, [libraryItems]);
+
+  function prefixKey(raw: string): string {
+    const cleaned = raw.trim();
+    if (/^\d+$/.test(cleaned)) {
+      return `n:${Number.parseInt(cleaned, 10)}`;
+    }
+    return `s:${cleaned}`;
+  }
+
+  function addBlacklistPrefix(raw: string) {
+    const cleaned = raw.trim();
+    if (!cleaned) return;
+    if (cleaned.length > 16) {
+      onError("黑名单编号长度不能超过 16 位");
+      return;
+    }
+    setBlacklistPrefixes((current) => {
+      const key = prefixKey(cleaned);
+      if (current.some((item) => prefixKey(item) === key)) {
+        return current;
+      }
+      return [...current, cleaned];
+    });
+    setBlacklistDraft("");
+  }
+
+  function removeBlacklistPrefix(target: string) {
+    const key = prefixKey(target);
+    setBlacklistPrefixes((current) => current.filter((item) => prefixKey(item) !== key));
+  }
+
+  const blacklistSelectOptions = useMemo(() => {
+    const activeKeys = new Set(blacklistPrefixes.map(prefixKey));
+    return libraryItems
+      .filter((item) => !activeKeys.has(prefixKey(item.prefix)))
+      .map((item) => {
+        const name = (item.name || "").split("#", 1)[0].trim();
+        return {
+          value: item.prefix,
+          label: name ? `${item.prefix} · ${name}` : item.prefix,
+        };
+      });
+  }, [libraryItems, blacklistPrefixes]);
+
+  function labelForBlacklistedPrefix(prefix: string) {
+    const cleaned = prefix.trim();
+    const byExact = libraryNameByPrefix.exact.get(cleaned);
+    if (byExact) return `${cleaned} · ${byExact}`;
+    if (/^\d+$/.test(cleaned)) {
+      const byNum = libraryNameByPrefix.byNum.get(Number.parseInt(cleaned, 10));
+      if (byNum) return `${cleaned} · ${byNum}`;
+    }
+    return cleaned;
   }
 
   function handleSelectTiebaAccount(accountId: number) {
@@ -319,6 +414,7 @@ export default function WeiboAutoPublishPanel({
         tieba_account_id: autoTieba ? tiebaAccountId : null,
         tieba_forum: autoTieba ? tiebaForum.trim() : "",
         scan_interval_minutes: scanIntervalMinutes,
+        blacklist_prefixes: blacklistPrefixes,
       });
       if (!mountedRef.current || seq !== stateSeqRef.current) return;
       setSavedConfig(state.config);
@@ -357,6 +453,9 @@ export default function WeiboAutoPublishPanel({
           `跳过无配图 ${res.skipped_no_images} 部`,
           `已发送 ${res.skipped_dedup} 部`,
         ];
+        if (res.skipped_blacklisted > 0) {
+          skippedParts.push(`黑名单跳过 ${res.skipped_blacklisted} 部`);
+        }
         if (res.skipped_invalid > 0) {
           skippedParts.push(`无效条目 ${res.skipped_invalid} 部`);
         }
@@ -424,8 +523,8 @@ export default function WeiboAutoPublishPanel({
           <div>
             <h2 className="text-sm font-semibold text-ink">定时自动发布配置</h2>
             <p className="mt-1 text-xs leading-5 text-ink/60">
-              每 {scanIntervalMinutes} 分钟检查资源库今日更新；有多个资源时首个立即发送、其余间隔{" "}
-              {savedConfig?.post_interval_minutes ?? 10} 分钟发送；无对应编号配图目录自动跳过，待配齐后下次检查再发；同日同集数不重复发。
+              每 {scanIntervalMinutes} 分钟检查资源库今日更新（跨过凌晨首次自动检查昨日更新）；有多个资源时首个立即发送、其余间隔{" "}
+              {savedConfig?.post_interval_minutes ?? 10} 分钟发送；黑名单或无对应编号配图目录自动跳过；同日同集数不重复发。
             </p>
             <p className="mt-1 text-xs text-ink/55">
               配图目录与文案提示词请在
@@ -637,6 +736,101 @@ export default function WeiboAutoPublishPanel({
                   ) : null}
                 </div>
               ) : null}
+            </div>
+
+            {/* 漫剧黑名单 */}
+            <div className="space-y-3 rounded-xl border border-line/80 bg-[#fafbfc] p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <p className="text-sm font-semibold text-ink">
+                    漫剧黑名单
+                    {blacklistPrefixes.length > 0 ? (
+                      <span className="ml-2 rounded-full bg-muted px-2 py-0.5 text-xs font-medium text-ink/70">
+                        {blacklistPrefixes.length} 部
+                      </span>
+                    ) : null}
+                  </p>
+                  <p className="mt-0.5 text-xs text-ink/55">
+                    加入黑名单的漫剧会在自动扫描与派发时跳过，不会创建或发送任务（保存后也会自动取消队列中同编号待发项）
+                  </p>
+                </div>
+                {blacklistPrefixes.length > 0 ? (
+                  <button
+                    type="button"
+                    onClick={() => setBlacklistPrefixes([])}
+                    className="text-xs font-medium text-ink/55 hover:text-danger"
+                  >
+                    清空黑名单
+                  </button>
+                ) : null}
+              </div>
+
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                <ClearableSelect
+                  className="min-w-0 flex-1"
+                  options={blacklistSelectOptions}
+                  value={null}
+                  onChange={(next) => {
+                    if (next) addBlacklistPrefix(next);
+                  }}
+                  placeholder={
+                    libraryItems.length === 0
+                      ? "资源库暂无剧目（可右侧直接输入编号）"
+                      : "从资源库搜索剧名或编号加入黑名单…"
+                  }
+                  ariaLabel="选择加入黑名单的漫剧"
+                  searchable
+                  searchPlaceholder="搜索编号或剧名"
+                  triggerClassName="flex h-9 w-full cursor-pointer items-center gap-2 rounded-lg border bg-white px-3 text-xs"
+                />
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    aria-label="手动输入黑名单编号"
+                    placeholder="或输入编号如 009"
+                    value={blacklistDraft}
+                    onChange={(event) => setBlacklistDraft(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") {
+                        event.preventDefault();
+                        addBlacklistPrefix(blacklistDraft);
+                      }
+                    }}
+                    className="h-9 w-36 rounded-lg border border-line bg-white px-2.5 text-xs text-ink outline-none focus:border-primary"
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-secondary !h-9 !rounded-lg !px-3 !text-xs !font-medium"
+                    disabled={!blacklistDraft.trim()}
+                    onClick={() => addBlacklistPrefix(blacklistDraft)}
+                  >
+                    添加
+                  </button>
+                </div>
+              </div>
+
+              {blacklistPrefixes.length > 0 ? (
+                <div className="flex flex-wrap gap-1.5">
+                  {blacklistPrefixes.map((prefix) => (
+                    <span
+                      key={`bl-${prefix}`}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-line bg-white px-3 py-1 text-xs font-medium text-ink"
+                    >
+                      <span>{labelForBlacklistedPrefix(prefix)}</span>
+                      <button
+                        type="button"
+                        aria-label={`移除黑名单 ${prefix}`}
+                        onClick={() => removeBlacklistPrefix(prefix)}
+                        className="grid h-4 w-4 place-items-center rounded-full bg-muted text-[11px] text-ink/60 transition hover:bg-danger hover:text-white"
+                      >
+                        ×
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              ) : (
+                <p className="text-xs text-ink/45">当前黑名单为空，所有今日更新剧目均会正常参与自动发布</p>
+              )}
             </div>
 
             {/* 发布选项 */}

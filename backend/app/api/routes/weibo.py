@@ -55,6 +55,7 @@ from app.services.weibo_auto_publish import (
     cancel_dispatch,
     list_dispatches,
     parse_account_ids,
+    parse_blacklist_prefixes,
     scan_user_auto_publish,
     update_config,
 )
@@ -461,6 +462,7 @@ def _auto_config_out(
             tieba_forum="",
             scan_interval_minutes=DEFAULT_SCAN_INTERVAL_MINUTES,
             post_interval_minutes=DEFAULT_POST_INTERVAL_MINUTES,
+            blacklist_prefixes=[],
             last_scanned_at=None,
         )
     return WeiboAutoPublishConfigOut(
@@ -473,6 +475,7 @@ def _auto_config_out(
         tieba_forum=row.tieba_forum or "",
         scan_interval_minutes=row.scan_interval_minutes,
         post_interval_minutes=row.post_interval_minutes,
+        blacklist_prefixes=parse_blacklist_prefixes(row.blacklist_prefixes_json),
         last_scanned_at=_utc_dt(row.last_scanned_at),
     )
 
@@ -536,6 +539,7 @@ def put_manju_auto_publish(
             tieba_account_id=body.tieba_account_id,
             tieba_forum=body.tieba_forum,
             scan_interval_minutes=body.scan_interval_minutes,
+            blacklist_prefixes=body.blacklist_prefixes,
             now=now,
             client=_pan_client(request),
         )
@@ -567,6 +571,7 @@ def scan_manju_auto_publish(
         skipped_dedup=summary.skipped_dedup,
         skipped_no_images=summary.skipped_no_images,
         skipped_invalid=summary.skipped_invalid,
+        skipped_blacklisted=summary.skipped_blacklisted,
         error=summary.error,
         config=_auto_config_out(cfg),
         dispatches=[
